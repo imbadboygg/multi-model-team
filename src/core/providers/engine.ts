@@ -19,6 +19,8 @@ interface Options {
   memberId?: string;
   model?: string;
   timeoutSec?: number;
+  /** 整次工具调用（包含多候选兜底链）的统一绝对截止时间戳（毫秒） */
+  deadlineMs?: number;
   signal?: AbortSignal;
 }
 interface AdvisorOptions extends Options {
@@ -87,7 +89,7 @@ export async function invokeMember(call: Invocation): Promise<Outcome> {
         "【提问包】", "岗位：" + role, "模型：" + model, system,
         cwd && "工作目录（请另附所需代码）：" + cwd, "任务：\n" + task,
       ].filter(Boolean).join("\n"));
-      const copied = await copyPacket(packet, signal);
+      const copied = await copyPacket(packet, signal, timeoutSec);
       if (signal?.aborted) return fail("任务已取消", true);
       const message = copied ? "提问包已复制，请手动转交。" : "无法写入剪贴板，请手动复制以下内容。";
       return { provider: provider.id, model, status: "clipboard", exitCode: copied ? 0 : 1, output: message + "\n" + packet };
@@ -149,7 +151,17 @@ async function dispatch(opts: Options, job: Job) {
     if (!member || !provider || !probe?.available) {
       result = fail(probe?.detail ?? "找不到指定成员或厂商");
     } else {
-      const timeoutSec = opts.timeoutSec ?? member.timeoutSec;
+      const rawTimeoutSec = opts.timeoutSec ?? member.timeoutSec;
+      let timeoutSec = rawTimeoutSec;
+      if (opts.deadlineMs !== undefined) {
+        const remainingMs = opts.deadlineMs - Date.now();
+        if (remainingMs <= 0) {
+          result = fail("整次调用已达到宿主总超时上限，停止继续兜底", true);
+          break;
+        }
+        const remainingSec = Math.max(1, Math.ceil(remainingMs / 1000));
+        timeoutSec = rawTimeoutSec > 0 ? Math.min(rawTimeoutSec, remainingSec) : remainingSec;
+      }
       const attemptStart = Date.now();
       let system = job.system;
       let task = job.task;

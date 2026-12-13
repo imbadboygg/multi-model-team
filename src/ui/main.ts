@@ -188,11 +188,35 @@ let toastMessage = "";
 let canSendMessage = false;
 
 const app = new App({ name: "multi-model-team", version: "3.0.0" }, {});
+const isHttpMode = Boolean((window as unknown as { __M3T_HTTP_MODE__?: boolean }).__M3T_HTTP_MODE__);
+const PROOF_STORAGE_KEY = "m3t_dash_proof";
+let httpSessionProof = "";
 
 interface ToolResponse<T> {
   isError?: boolean;
   content?: Array<{ type: string; text?: string }>;
   structuredContent?: T;
+}
+
+async function callPanelTool<T>(name: string, args: Record<string, unknown>): Promise<ToolResponse<T>> {
+  if (!isHttpMode) {
+    return (await app.callServerTool({ name, arguments: args })) as ToolResponse<T>;
+  }
+  const res = await fetch("/api/tool", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: {
+      "Content-Type": "application/json",
+      "X-M3T-Request": "1",
+      "X-M3T-Proof": httpSessionProof,
+    },
+    body: JSON.stringify({ name, arguments: args }),
+  });
+  const data = (await res.json().catch(() => ({}))) as ToolResponse<T> & { error?: string };
+  if (!res.ok) {
+    return { isError: true, content: [{ type: "text", text: data.error || `HTTP ${res.status}` }] };
+  }
+  return data;
 }
 
 function esc(value: unknown): string {
@@ -309,10 +333,7 @@ function syncFromState(next: DashboardState) {
 
 async function fetchState() {
   try {
-    const res = (await app.callServerTool({
-      name: "app_get_state",
-      arguments: {},
-    })) as ToolResponse<DashboardState>;
+    const res = await callPanelTool<DashboardState>("app_get_state", {});
     if (res.isError) {
       showToast(extractToolError(res, "刷新失败"));
       return;
@@ -333,13 +354,10 @@ async function handleSaveConfig() {
   isSaving = true;
   render();
   try {
-    const res = (await app.callServerTool({
-      name: "app_save_config",
-      arguments: {
-        config: draftConfig as unknown as Record<string, unknown>,
-        expectedRevision: state?.configRevision,
-      },
-    })) as ToolResponse<DashboardState>;
+    const res = await callPanelTool<DashboardState>("app_save_config", {
+      config: draftConfig as unknown as Record<string, unknown>,
+      expectedRevision: state?.configRevision,
+    });
     if (res.isError) {
       showToast(extractToolError(res, "保存失败，请先刷新后重试"));
       return;
@@ -366,10 +384,10 @@ async function handleApplyPreset(presetId: TeamPresetId) {
   isSaving = true;
   render();
   try {
-    const res = (await app.callServerTool({
-      name: "app_apply_preset",
-      arguments: { presetId, expectedRevision: state?.configRevision },
-    })) as ToolResponse<DashboardState>;
+    const res = await callPanelTool<DashboardState>("app_apply_preset", {
+      presetId,
+      expectedRevision: state?.configRevision,
+    });
     if (res.isError) {
       showToast(extractToolError(res, "套用套餐失败"));
       return;
@@ -390,10 +408,7 @@ async function handleRunHealthCheck() {
   isCheckingHealth = true;
   render();
   try {
-    const res = (await app.callServerTool({
-      name: "app_run_health_check",
-      arguments: {},
-    })) as ToolResponse<HealthCheckResult>;
+    const res = await callPanelTool<HealthCheckResult>("app_run_health_check", {});
     if (res.isError) {
       showToast(extractToolError(res, "自检失败"));
       return;
@@ -421,10 +436,7 @@ async function handleProbeSingleMember(memberId: string) {
   probingMemberId = memberId;
   render();
   try {
-    const res = (await app.callServerTool({
-      name: "app_probe_member",
-      arguments: { memberId },
-    })) as ToolResponse<HealthCheckItem>;
+    const res = await callPanelTool<HealthCheckItem>("app_probe_member", { memberId });
     if (res.isError) {
       showToast(extractToolError(res, "测试失败"));
       return;
@@ -447,10 +459,7 @@ async function handleSelectRun(id: string) {
   selectedRunDetail = null;
   render();
   try {
-    const res = (await app.callServerTool({
-      name: "app_get_run_detail",
-      arguments: { id },
-    })) as ToolResponse<RunDetail>;
+    const res = await callPanelTool<RunDetail>("app_get_run_detail", { id });
     if (seq !== detailRequestSeq || selectedRunId !== id) return;
     if (res.isError) {
       showToast(extractToolError(res, "读取详情失败"));
@@ -474,10 +483,7 @@ async function handleClearHistory() {
   }
   confirmClearPending = false;
   try {
-    const res = (await app.callServerTool({
-      name: "app_clear_history",
-      arguments: { confirm: true },
-    })) as ToolResponse<{ ok?: boolean }>;
+    const res = await callPanelTool<{ ok?: boolean }>("app_clear_history", { confirm: true });
     if (res.isError) {
       showToast(extractToolError(res, "清空失败"));
       return;
@@ -1307,6 +1313,48 @@ app.onhostcontextchanged = (ctx) => {
 };
 
 async function bootstrap() {
+  if (isHttpMode) {
+    const prefersDark = window.matchMedia?.("(prefers-color-scheme: dark)").matches;
+    applyDocumentTheme(prefersDark ? "dark" : "light");
+    const hash = window.location.hash || "";
+    const match = hash.match(/[#&]t=([a-f0-9]+)/i);
+    const token = match?.[1] ?? "";
+    if (token) {
+      window.history.replaceState(null, "", window.location.pathname);
+    }
+    try {
+      httpSessionProof = window.sessionStorage.getItem(PROOF_STORAGE_KEY) ?? "";
+    } catch {
+      httpSessionProof = "";
+    }
+    const authRes = await fetch("/api/auth", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: {
+        "Content-Type": "application/json",
+        "X-M3T-Request": "1",
+        ...(httpSessionProof ? { "X-M3T-Proof": httpSessionProof } : {}),
+      },
+      body: JSON.stringify({ token }),
+    });
+    const authJson = (await authRes.json().catch(() => ({}))) as { ok?: boolean; proof?: string };
+    if (!authRes.ok || !authJson.proof) {
+      const root = document.getElementById("app");
+      if (root) {
+        root.innerHTML = `<div class="loading-screen"><span>面板认证令牌已失效，请回到 Codex 重新调用 open_dashboard 打开面板。</span></div>`;
+      }
+      return;
+    }
+    httpSessionProof = authJson.proof;
+    try {
+      window.sessionStorage.setItem(PROOF_STORAGE_KEY, httpSessionProof);
+    } catch {
+      /* ignore */
+    }
+    canSendMessage = false;
+    await fetchState();
+    return;
+  }
   await app.connect();
   applyHostContext();
   canSendMessage = Boolean(app.getHostCapabilities()?.message);

@@ -21,7 +21,7 @@ A **highly flexible, zero-dependency, cross-platform (Windows / macOS / Linux)**
 
 ## Quick Install
 
-Prerequisites: **Node.js 20+**. The same core engine ships native plugins for both **Antigravity** and **DeepSeek Harness (DSH)**:
+Prerequisites: **Node.js 20+**. The same core engine ships native support for **Antigravity**, **DeepSeek Harness (DSH)**, and **Codex (CLI & Desktop)**:
 
 ### 1) Install for Antigravity
 
@@ -41,6 +41,22 @@ dsh plugin --profile <profile-name> add "link:<absolute-repo-path>/dsh"
 ```
 
 Restart DeepSeek Harness and open **Settings → 多模型协同** to configure your AI member pool, role fallback chains, and health checks (stored independently in `~/.dsh/multi-model-team/`).
+
+### 3) Install for Codex (CLI & Desktop)
+
+```bash
+# Install MCP server + Codex orchestrator skill (backs up ~/.codex/config.toml; leaves AGENTS.md untouched by default)
+node scripts/install-codex.mjs install
+
+# Optionally append an isolated rule block to ~/.codex/AGENTS.md
+node scripts/install-codex.mjs install --with-rules
+
+# Health check / safe uninstall
+node scripts/install-codex.mjs doctor
+node scripts/install-codex.mjs uninstall
+```
+
+Restart Codex (CLI or Desktop), then ask to **"Open the Multi-Model Team dashboard"** (launches a loopback-only `127.0.0.1` web dashboard with one-time token + origin-bound proof auth and 30-minute idle auto-exit) or **"Ask the advisor for an independent architecture review"**. Codex and Antigravity share the same local AI roster and collaboration history by default.
 
 Reload Antigravity, open the **Multi-Model Team** panel from the sidebar or side-pane `+` menu, pick a preset or customize your AI members, and run **Health Check**.
 

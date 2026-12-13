@@ -23,7 +23,7 @@
 
 ## 3 分钟快速安装
 
-前提条件：已安装 **Node.js 20+**。本仓库同一套核心引擎同时支持 **Antigravity** 和 **DeepSeek Harness (DSH)**：
+前提条件：已安装 **Node.js 20+**。本仓库同一套核心引擎原生支持 **Antigravity**、**DeepSeek Harness (DSH)** 和 **Codex（CLI & 桌面版）** 三大宿主：
 
 ### 1) 安装到 Antigravity
 
@@ -43,6 +43,22 @@ dsh plugin --profile <profile名> add "link:<仓库绝对路径>/dsh"
 ```
 
 重启 DeepSeek Harness 后，打开 **设置 → 多模型协同** 即可自由配置 AI 成员池、岗位兜底链和一键连通自检（配置独立存于 `~/.dsh/multi-model-team/`，默认以 DSH 为总管）。
+
+### 3) 安装到 Codex（CLI & 桌面版）
+
+```bash
+# 安装 MCP 服务 + Codex 专版协同技能（自动备份 ~/.codex/config.toml，默认不修改 AGENTS.md）
+node scripts/install-codex.mjs install
+
+# 如希望顺便在 ~/.codex/AGENTS.md 追加隔离标记块规范，可加上 --with-rules
+node scripts/install-codex.mjs install --with-rules
+
+# 一键自检 / 安全卸载
+node scripts/install-codex.mjs doctor
+node scripts/install-codex.mjs uninstall
+```
+
+安装完成后重启 Codex（CLI 或桌面版），在对话中直接说「**打开多模型协同面板**」（自动在本机 `127.0.0.1` 回环打开浏览器可视化面板，采用一次性 Token + 源绑定 Proof 鉴权，空闲 30 分钟自动退出）或「**请军师背靠背评估这个方案**」即可开始协同。Codex 与 Antigravity 默认共享同一份本机 AI 阵容配置与协同历史。
 
 安装完成后刷新或重启 Antigravity，在左侧栏或对话右侧 `+` 菜单打开面板：
 1. 在 **「总览与套餐」** 选一套适合你手里 AI 的套餐，或在 **「AI 成员池」** 自由增删模型；

@@ -1,5 +1,5 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import type { EffortLevel, SandboxMode } from "../../shared/types.js";
 import { effortSchema, modelSchema } from "../config.js";
@@ -75,11 +75,26 @@ interface CodexCall {
   skipGitCheck?: boolean;
   review?: { base?: string; commit?: string };
   health?: boolean;
+  disableSelfMcp?: boolean;
   signal?: AbortSignal;
 }
 
+/** 仅当 Codex config.toml 中确实注册了 multi-model-team 时才返回 true，避免对未安装该 MCP 的用户构造不完整配置表触发 invalid transport */
+export function hasCodexSelfMcpConfig(env: NodeJS.ProcessEnv = process.env): boolean {
+  if (env.M3T_HOST?.trim().toLowerCase() !== "codex") return false;
+  const codexHome = env.CODEX_HOME?.trim() || join(homedir(), ".codex");
+  const configPath = join(codexHome, "config.toml");
+  if (!existsSync(configPath)) return false;
+  try {
+    const raw = readFileSync(configPath, "utf8");
+    return /^\s*\[\s*mcp_servers\s*\.\s*(?:"multi-model-team"|'multi-model-team'|multi-model-team)\s*\]/m.test(raw);
+  } catch {
+    return false;
+  }
+}
+
 export function buildCodexArgs(call: Pick<CodexCall, "readonly" | "worktree" | "resumeSessionId" | "skipGitCheck"
-  | "model" | "effort" | "review" | "health">, outputFile?: string): string[] {
+  | "model" | "effort" | "review" | "health" | "disableSelfMcp">, outputFile?: string): string[] {
   if (call.resumeSessionId !== undefined && call.worktree) {
     throw new Error("resumeSessionId 和 worktree 不能同时指定");
   }
@@ -107,6 +122,7 @@ export function buildCodexArgs(call: Pick<CodexCall, "readonly" | "worktree" | "
     "model_reasoning_effort=" + effortSchema.parse(call.effort),
     "-c",
     'approval_policy="never"',
+    ...(call.disableSelfMcp ? ["-c", "mcp_servers.multi-model-team.enabled=false"] : []),
     "--json",
   );
   if (outputFile) args.push("-o", outputFile);
@@ -119,8 +135,19 @@ export async function codex(call: CodexCall): Promise<Outcome> {
   const temp = call.health ? undefined : mkdtempSync(join(tmpdir(), "m3t-"));
   const outputFile = temp && join(temp, "result.txt");
   try {
-    const args = buildCodexArgs(call, outputFile);
-    const result = await runSubprocess({ command, args, cwd, stdin: prompt, timeoutSec, signal });
+    const disableSelfMcp = call.disableSelfMcp ?? hasCodexSelfMcpConfig();
+    const args = buildCodexArgs({ ...call, disableSelfMcp }, outputFile);
+    const parentDepth = Number.parseInt(process.env.M3T_DEPTH ?? "0", 10);
+    const nextDepth = Number.isFinite(parentDepth) && parentDepth >= 0 ? parentDepth + 1 : 1;
+    const result = await runSubprocess({
+      command,
+      args,
+      cwd,
+      stdin: prompt,
+      timeoutSec,
+      signal,
+      env: { M3T_DEPTH: String(nextDepth), M3T_CHILD: "1" },
+    });
     const sessionId = extractCodexSessionId(result.stdout) ?? call.resumeSessionId;
     if (result.aborted) return { ...failure("codex", model, "Codex 执行已取消", true), sessionId };
     if (result.timedOut) return { ...failure("codex", model, "Codex 执行超时", true), sessionId };
@@ -156,14 +183,16 @@ export function resolveClipboardCommands(): string[][] {
   return linuxCandidates;
 }
 
-export async function copyPacket(packet: string, signal?: AbortSignal) {
+export async function copyPacket(packet: string, signal?: AbortSignal, timeoutSec = 5) {
+  const effectiveTimeout = timeoutSec > 0 ? Math.min(5, timeoutSec) : 5;
   for (const [command, ...args] of resolveClipboardCommands()) {
     if (signal?.aborted) return false;
     try {
       const result = await runSubprocess({
-        command, args, stdin: packet, timeoutSec: 5, minimalEnv: true, signal,
+        command, args, stdin: packet, timeoutSec: effectiveTimeout, minimalEnv: true, signal,
       });
       if (result.exitCode === 0) return true;
+      if (result.timedOut) return false;
     } catch { /* Always return a manually copyable packet. */ }
   }
   return false;

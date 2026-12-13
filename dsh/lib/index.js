@@ -8,7 +8,7 @@ var __export = (target, all) => {
 
 // src/dsh/index.ts
 import { existsSync as existsSync4, mkdirSync as mkdirSync3, writeFileSync as writeFileSync3 } from "node:fs";
-import { homedir as homedir2 } from "node:os";
+import { homedir as homedir3 } from "node:os";
 import { join as join7, resolve as resolve4 } from "node:path";
 
 // src/core/config.ts
@@ -5004,7 +5004,7 @@ import { tmpdir as tmpdir2 } from "node:os";
 
 // src/core/providers/cli.ts
 import { existsSync as existsSync3, mkdtempSync, readFileSync as readFileSync5, rmSync as rmSync4 } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir as homedir2, tmpdir } from "node:os";
 import { join as join6 } from "node:path";
 
 // src/core/runner.ts
@@ -5320,6 +5320,18 @@ function lastMessage(jsonl) {
   }
   return text;
 }
+function hasCodexSelfMcpConfig(env = process.env) {
+  if (env.M3T_HOST?.trim().toLowerCase() !== "codex") return false;
+  const codexHome = env.CODEX_HOME?.trim() || join6(homedir2(), ".codex");
+  const configPath = join6(codexHome, "config.toml");
+  if (!existsSync3(configPath)) return false;
+  try {
+    const raw = readFileSync5(configPath, "utf8");
+    return /^\s*\[\s*mcp_servers\s*\.\s*(?:"multi-model-team"|'multi-model-team'|multi-model-team)\s*\]/m.test(raw);
+  } catch {
+    return false;
+  }
+}
 function buildCodexArgs(call, outputFile) {
   if (call.resumeSessionId !== void 0 && call.worktree) {
     throw new Error("resumeSessionId \u548C worktree \u4E0D\u80FD\u540C\u65F6\u6307\u5B9A");
@@ -5348,6 +5360,7 @@ function buildCodexArgs(call, outputFile) {
     "model_reasoning_effort=" + effortSchema.parse(call.effort),
     "-c",
     'approval_policy="never"',
+    ...call.disableSelfMcp ? ["-c", "mcp_servers.multi-model-team.enabled=false"] : [],
     "--json"
   );
   if (outputFile) args.push("-o", outputFile);
@@ -5359,8 +5372,19 @@ async function codex(call) {
   const temp = call.health ? void 0 : mkdtempSync(join6(tmpdir(), "m3t-"));
   const outputFile = temp && join6(temp, "result.txt");
   try {
-    const args = buildCodexArgs(call, outputFile);
-    const result = await runSubprocess({ command, args, cwd, stdin: prompt, timeoutSec, signal });
+    const disableSelfMcp = call.disableSelfMcp ?? hasCodexSelfMcpConfig();
+    const args = buildCodexArgs({ ...call, disableSelfMcp }, outputFile);
+    const parentDepth = Number.parseInt(process.env.M3T_DEPTH ?? "0", 10);
+    const nextDepth = Number.isFinite(parentDepth) && parentDepth >= 0 ? parentDepth + 1 : 1;
+    const result = await runSubprocess({
+      command,
+      args,
+      cwd,
+      stdin: prompt,
+      timeoutSec,
+      signal,
+      env: { M3T_DEPTH: String(nextDepth), M3T_CHILD: "1" }
+    });
     const sessionId = extractCodexSessionId(result.stdout) ?? call.resumeSessionId;
     if (result.aborted) return { ...failure("codex", model, "Codex \u6267\u884C\u5DF2\u53D6\u6D88", true), sessionId };
     if (result.timedOut) return { ...failure("codex", model, "Codex \u6267\u884C\u8D85\u65F6", true), sessionId };
@@ -5398,7 +5422,8 @@ function resolveClipboardCommands() {
   if (existsSync3("/usr/bin/xclip")) linuxCandidates.push(["/usr/bin/xclip", "-selection", "clipboard"]);
   return linuxCandidates;
 }
-async function copyPacket(packet, signal) {
+async function copyPacket(packet, signal, timeoutSec = 5) {
+  const effectiveTimeout = timeoutSec > 0 ? Math.min(5, timeoutSec) : 5;
   for (const [command, ...args] of resolveClipboardCommands()) {
     if (signal?.aborted) return false;
     try {
@@ -5406,11 +5431,12 @@ async function copyPacket(packet, signal) {
         command,
         args,
         stdin: packet,
-        timeoutSec: 5,
+        timeoutSec: effectiveTimeout,
         minimalEnv: true,
         signal
       });
       if (result.exitCode === 0) return true;
+      if (result.timedOut) return false;
     } catch {
     }
   }
@@ -5624,7 +5650,7 @@ async function invokeMember(call) {
         cwd && "\u5DE5\u4F5C\u76EE\u5F55\uFF08\u8BF7\u53E6\u9644\u6240\u9700\u4EE3\u7801\uFF09\uFF1A" + cwd,
         "\u4EFB\u52A1\uFF1A\n" + task
       ].filter(Boolean).join("\n"));
-      const copied = await copyPacket(packet, signal);
+      const copied = await copyPacket(packet, signal, timeoutSec);
       if (signal?.aborted) return fail("\u4EFB\u52A1\u5DF2\u53D6\u6D88", true);
       const message = copied ? "\u63D0\u95EE\u5305\u5DF2\u590D\u5236\uFF0C\u8BF7\u624B\u52A8\u8F6C\u4EA4\u3002" : "\u65E0\u6CD5\u5199\u5165\u526A\u8D34\u677F\uFF0C\u8BF7\u624B\u52A8\u590D\u5236\u4EE5\u4E0B\u5185\u5BB9\u3002";
       return { provider: provider.id, model, status: "clipboard", exitCode: copied ? 0 : 1, output: message + "\n" + packet };
@@ -5678,7 +5704,17 @@ async function dispatch(opts, job) {
     if (!member2 || !provider || !probe?.available) {
       result = fail(probe?.detail ?? "\u627E\u4E0D\u5230\u6307\u5B9A\u6210\u5458\u6216\u5382\u5546");
     } else {
-      const timeoutSec = opts.timeoutSec ?? member2.timeoutSec;
+      const rawTimeoutSec = opts.timeoutSec ?? member2.timeoutSec;
+      let timeoutSec = rawTimeoutSec;
+      if (opts.deadlineMs !== void 0) {
+        const remainingMs = opts.deadlineMs - Date.now();
+        if (remainingMs <= 0) {
+          result = fail("\u6574\u6B21\u8C03\u7528\u5DF2\u8FBE\u5230\u5BBF\u4E3B\u603B\u8D85\u65F6\u4E0A\u9650\uFF0C\u505C\u6B62\u7EE7\u7EED\u515C\u5E95", true);
+          break;
+        }
+        const remainingSec = Math.max(1, Math.ceil(remainingMs / 1e3));
+        timeoutSec = rawTimeoutSec > 0 ? Math.min(rawTimeoutSec, remainingSec) : remainingSec;
+      }
       const attemptStart = Date.now();
       let system = job.system;
       let task = job.task;
@@ -5920,7 +5956,7 @@ var DEFAULT_DSH_CONFIG = {
 function resolveDshDataDir(customDir) {
   const custom2 = customDir?.trim() || process.env.M3T_DSH_DATA_DIR?.trim();
   if (custom2) return resolve4(custom2);
-  const dshHome = process.env.DSH_HOME?.trim() || join7(homedir2(), ".dsh");
+  const dshHome = process.env.DSH_HOME?.trim() || join7(homedir3(), ".dsh");
   return resolve4(dshHome, "multi-model-team");
 }
 function ensureDshConfig(dataDir) {

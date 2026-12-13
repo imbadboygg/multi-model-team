@@ -46,3 +46,39 @@ export function withFileLock<T>(lockPath: string, fn: () => T): T {
     rmSync(lockPath, { force: true });
   }
 }
+
+/** 异步跨进程文件互斥锁：确保锁持续持有直到 async fn() 完成，绝不提前释放 */
+export async function withFileLockAsync<T>(lockPath: string, fn: () => Promise<T>): Promise<T> {
+  mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
+  const deadline = Date.now() + LOCK_WAIT_MS;
+  let fd: number | null = null;
+
+  while (fd === null) {
+    try {
+      fd = openSync(lockPath, "wx", 0o600);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "EEXIST") throw error;
+      try {
+        const st = statSync(lockPath);
+        if (Date.now() - st.mtimeMs > STALE_LOCK_MS) {
+          rmSync(lockPath, { force: true });
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error("并发操作等待文件锁超时，请稍后重试。");
+      }
+      await new Promise((r) => setTimeout(r, 20));
+    }
+  }
+
+  try {
+    return await fn();
+  } finally {
+    try { closeSync(fd); } catch { /* ignore */ }
+    rmSync(lockPath, { force: true });
+  }
+}

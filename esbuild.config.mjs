@@ -11,7 +11,8 @@ const args = new Set(process.argv.slice(2));
 const buildServerOnly = args.has("--server");
 const buildUiOnly = args.has("--ui");
 const buildDshOnly = args.has("--dsh");
-const buildAll = !buildServerOnly && !buildUiOnly && !buildDshOnly;
+const buildCodexOnly = args.has("--codex");
+const buildAll = !buildServerOnly && !buildUiOnly && !buildDshOnly && !buildCodexOnly;
 
 async function buildServer() {
   await esbuild.build({
@@ -77,6 +78,26 @@ async function buildDsh() {
   console.log("[build] dsh/lib/index.js ready");
 }
 
+async function buildCodexDashboard() {
+  await esbuild.build({
+    entryPoints: [resolve(__dirname, "src/codex/dashboard-cli.ts")],
+    bundle: true,
+    platform: "node",
+    target: "node20",
+    format: "esm",
+    outfile: resolve(distDir, "dashboard-server.mjs"),
+    banner: {
+      js: [
+        "import { createRequire as __m3tCodexRequire } from 'node:module';",
+        "const require = __m3tCodexRequire(import.meta.url);",
+      ].join("\n"),
+    },
+    sourcemap: false,
+    minify: false,
+  });
+  console.log("[build] dist/dashboard-server.mjs ready");
+}
+
 if (buildAll || buildServerOnly) {
   await buildServer();
 }
@@ -85,4 +106,7 @@ if (buildAll || buildUiOnly) {
 }
 if (buildAll || buildDshOnly) {
   await buildDsh();
+}
+if (buildAll || buildCodexOnly) {
+  await buildCodexDashboard();
 }

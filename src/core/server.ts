@@ -25,6 +25,37 @@ import { askDeepSeek, runAdvisor, runGptReview, runGptWorker, runReviewer, runWo
 import { loadProviderCatalog, TEAM_PRESETS } from "./providers/catalog.js";
 import { redactSecrets } from "./security.js";
 import { clearHistory, getRunDetail, listRuns } from "./store.js";
+import { ensureCodexDashboard } from "../codex/dashboard-server.js";
+
+export type HostMode = "antigravity" | "codex";
+
+export function resolveHostMode(env: NodeJS.ProcessEnv = process.env): HostMode {
+  return env.M3T_HOST?.trim().toLowerCase() === "codex" ? "codex" : "antigravity";
+}
+
+export function resolveRecursionDepth(env: NodeJS.ProcessEnv = process.env): number {
+  const n = Number.parseInt(env.M3T_DEPTH ?? "0", 10);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+export function resolveHostTimeoutCap(hostMode: HostMode, env: NodeJS.ProcessEnv = process.env): number | undefined {
+  if (hostMode !== "codex") return undefined;
+  const raw = Number.parseInt(env.M3T_HOST_TIMEOUT_CAP_SEC ?? "3300", 10);
+  return Number.isFinite(raw) && raw > 0 ? raw : 3300;
+}
+
+export function clampTimeoutForHost(
+  requested: number | undefined,
+  memberDefault: number | undefined,
+  hostMode: HostMode,
+  env: NodeJS.ProcessEnv = process.env,
+): number | undefined {
+  const cap = resolveHostTimeoutCap(hostMode, env);
+  if (!cap) return requested;
+  const base = requested ?? memberDefault ?? 0;
+  if (base <= 0 || base > cap) return cap;
+  return base;
+}
 
 const filename = fileURLToPath(import.meta.url);
 export const DASHBOARD_RESOURCE = {
@@ -71,7 +102,14 @@ function runReply(result: { record: RunRecord; output: string }) {
   return reply(result.output, result, ["error", "timeout"].includes(result.record.status));
 }
 
-export function createServer(dataDir = resolveDataDir()): McpServer {
+export function createServer(
+  dataDir = resolveDataDir(),
+  opts: { hostMode?: HostMode; depth?: number; env?: NodeJS.ProcessEnv } = {},
+): McpServer {
+  const envVars = opts.env ?? process.env;
+  const hostMode = opts.hostMode ?? resolveHostMode(envVars);
+  const depth = opts.depth ?? resolveRecursionDepth(envVars);
+  const isCodexHost = hostMode === "codex";
   const server = new McpServer({ name: "multi-model-team", version: "3.0.0" });
   let lastHealthCheck: HealthCheckResult | undefined;
   const settings = () => ({ config: loadConfig(dataDir), dataDir, providers: loadProviderCatalog(dataDir) });
@@ -80,16 +118,60 @@ export function createServer(dataDir = resolveDataDir()): McpServer {
     return { ...status, recentRuns: listRuns(dataDir, 50, status.config.security.redactSecrets), lastHealthCheck };
   };
 
-  const { uri, ...metadata } = DASHBOARD_RESOURCE;
-  server.registerResource("dashboard", uri, metadata, () => ({
-    contents: [{ ...DASHBOARD_RESOURCE, text: dashboardHtml() }],
-  }));
+  const guardRecursion = (): CallToolResult | undefined => {
+    if (depth >= 1) {
+      return reply(
+        "已触发递归深度保护（M3T_DEPTH=" + depth + "）：当前进程属于被委派的子代理，禁止再次调用多模型协同工具。",
+        { blockedByRecursionGuard: true, depth },
+        true,
+      );
+    }
+    return undefined;
+  };
+
+  const withHostBudget = <T extends { timeoutSec?: number }>(args: T) => {
+    const cap = resolveHostTimeoutCap(hostMode, envVars);
+    if (!cap) return args;
+    return { ...args, deadlineMs: Date.now() + cap * 1000 };
+  };
+
+  if (!isCodexHost) {
+    const { uri, ...metadata } = DASHBOARD_RESOURCE;
+    server.registerResource("dashboard", uri, metadata, () => ({
+      contents: [{ ...DASHBOARD_RESOURCE, text: dashboardHtml() }],
+    }));
+  }
 
   server.registerTool("open_dashboard", {
-    description: "打开三模型协同面板，查看模型、环境、连通状态与历史。", inputSchema: {}, _meta: DASHBOARD_META,
-  }, () => {
+    description: isCodexHost
+      ? "在本机浏览器打开多模型协同可视化面板（仅绑定 127.0.0.1，支持套餐切换、15 厂商配置、一键自检与脱敏历史）。"
+      : "打开三模型协同面板，查看模型、环境、连通状态与历史。",
+    inputSchema: {},
+    ...(isCodexHost ? {} : { _meta: DASHBOARD_META }),
+  }, async () => {
+    const blocked = guardRecursion();
+    if (blocked) return blocked;
     const data = state();
-    return reply(summary(data), data);
+    if (!isCodexHost) return reply(summary(data), data);
+    try {
+      const bridge = await ensureCodexDashboard(dataDir);
+      const notice = bridge.opened
+        ? `已在默认浏览器打开多模型协同控制面板（${bridge.baseUrl}，仅本机回环可访问，空闲 30 分钟自动关闭）。`
+        : `多模型协同控制面板已启动于 ${bridge.baseUrl}；如未自动弹窗，请手动从本机受保护文件 ${bridge.urlFilePath} 打开一次认证链接。`;
+      return reply(`${notice}\n当前阵容：${summary(data)}`, {
+        host: "codex",
+        baseUrl: bridge.baseUrl,
+        opened: bridge.opened,
+        urlFilePath: bridge.urlFilePath,
+        roles: data.env.roles,
+      });
+    } catch (error) {
+      return reply(
+        `启动本机控制面板失败：${redactSecrets(error instanceof Error ? error.message : String(error))}\n当前阵容：${summary(data)}`,
+        { host: "codex", roles: data.env.roles },
+        true,
+      );
+    }
   });
 
   const task = z.string().refine(s => !!s.trim(), "任务不能为空");
@@ -109,37 +191,40 @@ export function createServer(dataDir = resolveDataDir()): McpServer {
 
   server.registerTool("ask_advisor", {
     description: "请军师独立规划、审查逻辑或优化文案。可指定成员，默认按岗位候选顺序调用。", inputSchema: advisor,
-  }, async (args, extra) => runReply(await runAdvisor({ ...args, ...settings(), signal: extra.signal })));
+  }, async (args, extra) => guardRecursion() ?? runReply(await runAdvisor({ ...withHostBudget(args), ...settings(), signal: extra.signal })));
 
   server.registerTool("delegate_work", {
     description: "委派代码任务。Codex CLI 使用沙箱，API 成员仅提供建议，不能修改工作区。", inputSchema: worker,
-  }, async (args, extra) => runReply(await runWorker({ ...args, ...settings(), signal: extra.signal })));
+  }, async (args, extra) => guardRecursion() ?? runReply(await runWorker({ ...withHostBudget(args), ...settings(), signal: extra.signal })));
 
   server.registerTool("review_changes", {
     description: "只读分级审查，返回 PASS 或 BLOCK。API 或 Claude 成员会收到脱敏后的 Git 状态和差异。", inputSchema: reviewer,
-  }, async (args, extra) => runReply(await runReviewer({ ...args, ...settings(), signal: extra.signal })));
+  }, async (args, extra) => guardRecursion() ?? runReply(await runReviewer({ ...withHostBudget(args), ...settings(), signal: extra.signal })));
 
   server.registerTool("ask_deepseek", {
     description: "ask_advisor 的兼容别名，支持旧版 DeepSeek 模式。",
     inputSchema: { ...advisor, mode: deepSeekModeSchema.optional() },
-  }, async (args, extra) => runReply(await askDeepSeek({ ...args, ...settings(), signal: extra.signal })));
+  }, async (args, extra) => guardRecursion() ?? runReply(await askDeepSeek({ ...withHostBudget(args), ...settings(), signal: extra.signal })));
 
   server.registerTool("run_gpt_worker", {
     description: "delegate_work 的兼容别名，支持旧版 GPT 模式。",
     inputSchema: { ...worker, mode: gptModeSchema.optional() },
-  }, async (args, extra) => runReply(await runGptWorker({ ...args, ...settings(), signal: extra.signal })));
+  }, async (args, extra) => guardRecursion() ?? runReply(await runGptWorker({ ...withHostBudget(args), ...settings(), signal: extra.signal })));
 
   server.registerTool("run_gpt_review", {
     description: "review_changes 的兼容别名，API 或 Claude 成员会收到脱敏 Git 差异。",
     inputSchema: { ...reviewer, mode: gptModeSchema.optional() },
-  }, async (args, extra) => runReply(await runGptReview({ ...args, ...settings(), signal: extra.signal })));
+  }, async (args, extra) => guardRecursion() ?? runReply(await runGptReview({ ...withHostBudget(args), ...settings(), signal: extra.signal })));
 
   server.registerTool("get_team_status", {
     description: "查看当前模型配置与本地环境探测结果。", inputSchema: {},
   }, () => {
     const status = getTeamStatus(dataDir);
-    return reply(summary(status), { config: status.config, env: status.env });
+    return reply(summary(status), { config: status.config, env: status.env, hostMode, depth });
   });
+
+  // Codex 宿主模式仅暴露上述 8 个协同工具，不向模型暴露 app_* 内部面板修改接口（由回环 Web 面板独立鉴权调用）
+  if (isCodexHost) return server;
 
   server.registerTool("app_get_state", {
     description: "刷新面板数据", inputSchema: {}, _meta: APP_ONLY_META,

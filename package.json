@@ -9,9 +9,11 @@
     "build:server": "node esbuild.config.mjs --server",
     "build:ui": "node esbuild.config.mjs --ui",
     "build:dsh": "node esbuild.config.mjs --dsh",
+    "build:codex": "node esbuild.config.mjs --codex",
     "build": "node esbuild.config.mjs",
     "test": "node --import tsx --test tests/*.test.ts",
-    "install:plugin": "node scripts/install.mjs"
+    "install:plugin": "node scripts/install.mjs",
+    "install:codex": "node scripts/install-codex.mjs install"
   },
   "dependencies": {
     "@modelcontextprotocol/ext-apps": "^1.0.0",

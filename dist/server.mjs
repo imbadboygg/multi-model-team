@@ -7253,9 +7253,9 @@ var require_dist = __commonJS({
 });
 
 // src/core/server.ts
-import { existsSync as existsSync4, readFileSync as readFileSync6, realpathSync as realpathSync2 } from "node:fs";
-import { dirname as dirname2, join as join7 } from "node:path";
-import { fileURLToPath } from "node:url";
+import { existsSync as existsSync5, readFileSync as readFileSync7, realpathSync as realpathSync2 } from "node:fs";
+import { dirname as dirname3, join as join8 } from "node:path";
+import { fileURLToPath as fileURLToPath2 } from "node:url";
 
 // node_modules/zod/v3/external.js
 var external_exports = {};
@@ -21685,6 +21685,41 @@ function withFileLock(lockPath, fn) {
     rmSync(lockPath, { force: true });
   }
 }
+async function withFileLockAsync(lockPath, fn) {
+  mkdirSync(dirname(lockPath), { recursive: true, mode: 448 });
+  const deadline = Date.now() + LOCK_WAIT_MS;
+  let fd = null;
+  while (fd === null) {
+    try {
+      fd = openSync(lockPath, "wx", 384);
+    } catch (error2) {
+      const code = error2.code;
+      if (code !== "EEXIST") throw error2;
+      try {
+        const st = statSync(lockPath);
+        if (Date.now() - st.mtimeMs > STALE_LOCK_MS) {
+          rmSync(lockPath, { force: true });
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error("\u5E76\u53D1\u64CD\u4F5C\u7B49\u5F85\u6587\u4EF6\u9501\u8D85\u65F6\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002");
+      }
+      await new Promise((r) => setTimeout(r, 20));
+    }
+  }
+  try {
+    return await fn();
+  } finally {
+    try {
+      closeSync(fd);
+    } catch {
+    }
+    rmSync(lockPath, { force: true });
+  }
+}
 
 // src/core/security.ts
 import { realpathSync, statSync as statSync2 } from "node:fs";
@@ -22525,7 +22560,7 @@ import { tmpdir as tmpdir2 } from "node:os";
 
 // src/core/providers/cli.ts
 import { existsSync as existsSync3, mkdtempSync, readFileSync as readFileSync5, rmSync as rmSync4 } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir as homedir3, tmpdir } from "node:os";
 import { join as join6 } from "node:path";
 
 // src/core/runner.ts
@@ -22841,6 +22876,18 @@ function lastMessage(jsonl) {
   }
   return text;
 }
+function hasCodexSelfMcpConfig(env = process.env) {
+  if (env.M3T_HOST?.trim().toLowerCase() !== "codex") return false;
+  const codexHome = env.CODEX_HOME?.trim() || join6(homedir3(), ".codex");
+  const configPath = join6(codexHome, "config.toml");
+  if (!existsSync3(configPath)) return false;
+  try {
+    const raw = readFileSync5(configPath, "utf8");
+    return /^\s*\[\s*mcp_servers\s*\.\s*(?:"multi-model-team"|'multi-model-team'|multi-model-team)\s*\]/m.test(raw);
+  } catch {
+    return false;
+  }
+}
 function buildCodexArgs(call, outputFile) {
   if (call.resumeSessionId !== void 0 && call.worktree) {
     throw new Error("resumeSessionId \u548C worktree \u4E0D\u80FD\u540C\u65F6\u6307\u5B9A");
@@ -22869,6 +22916,7 @@ function buildCodexArgs(call, outputFile) {
     "model_reasoning_effort=" + effortSchema.parse(call.effort),
     "-c",
     'approval_policy="never"',
+    ...call.disableSelfMcp ? ["-c", "mcp_servers.multi-model-team.enabled=false"] : [],
     "--json"
   );
   if (outputFile) args.push("-o", outputFile);
@@ -22880,8 +22928,19 @@ async function codex(call) {
   const temp = call.health ? void 0 : mkdtempSync(join6(tmpdir(), "m3t-"));
   const outputFile = temp && join6(temp, "result.txt");
   try {
-    const args = buildCodexArgs(call, outputFile);
-    const result = await runSubprocess({ command, args, cwd, stdin: prompt, timeoutSec, signal });
+    const disableSelfMcp = call.disableSelfMcp ?? hasCodexSelfMcpConfig();
+    const args = buildCodexArgs({ ...call, disableSelfMcp }, outputFile);
+    const parentDepth = Number.parseInt(process.env.M3T_DEPTH ?? "0", 10);
+    const nextDepth = Number.isFinite(parentDepth) && parentDepth >= 0 ? parentDepth + 1 : 1;
+    const result = await runSubprocess({
+      command,
+      args,
+      cwd,
+      stdin: prompt,
+      timeoutSec,
+      signal,
+      env: { M3T_DEPTH: String(nextDepth), M3T_CHILD: "1" }
+    });
     const sessionId = extractCodexSessionId(result.stdout) ?? call.resumeSessionId;
     if (result.aborted) return { ...failure("codex", model, "Codex \u6267\u884C\u5DF2\u53D6\u6D88", true), sessionId };
     if (result.timedOut) return { ...failure("codex", model, "Codex \u6267\u884C\u8D85\u65F6", true), sessionId };
@@ -22919,7 +22978,8 @@ function resolveClipboardCommands() {
   if (existsSync3("/usr/bin/xclip")) linuxCandidates.push(["/usr/bin/xclip", "-selection", "clipboard"]);
   return linuxCandidates;
 }
-async function copyPacket(packet, signal) {
+async function copyPacket(packet, signal, timeoutSec = 5) {
+  const effectiveTimeout = timeoutSec > 0 ? Math.min(5, timeoutSec) : 5;
   for (const [command, ...args] of resolveClipboardCommands()) {
     if (signal?.aborted) return false;
     try {
@@ -22927,11 +22987,12 @@ async function copyPacket(packet, signal) {
         command,
         args,
         stdin: packet,
-        timeoutSec: 5,
+        timeoutSec: effectiveTimeout,
         minimalEnv: true,
         signal
       });
       if (result.exitCode === 0) return true;
+      if (result.timedOut) return false;
     } catch {
     }
   }
@@ -23145,7 +23206,7 @@ async function invokeMember(call) {
         cwd && "\u5DE5\u4F5C\u76EE\u5F55\uFF08\u8BF7\u53E6\u9644\u6240\u9700\u4EE3\u7801\uFF09\uFF1A" + cwd,
         "\u4EFB\u52A1\uFF1A\n" + task
       ].filter(Boolean).join("\n"));
-      const copied = await copyPacket(packet, signal);
+      const copied = await copyPacket(packet, signal, timeoutSec);
       if (signal?.aborted) return fail("\u4EFB\u52A1\u5DF2\u53D6\u6D88", true);
       const message = copied ? "\u63D0\u95EE\u5305\u5DF2\u590D\u5236\uFF0C\u8BF7\u624B\u52A8\u8F6C\u4EA4\u3002" : "\u65E0\u6CD5\u5199\u5165\u526A\u8D34\u677F\uFF0C\u8BF7\u624B\u52A8\u590D\u5236\u4EE5\u4E0B\u5185\u5BB9\u3002";
       return { provider: provider.id, model, status: "clipboard", exitCode: copied ? 0 : 1, output: message + "\n" + packet };
@@ -23199,7 +23260,17 @@ async function dispatch(opts, job) {
     if (!member2 || !provider || !probe?.available) {
       result = fail(probe?.detail ?? "\u627E\u4E0D\u5230\u6307\u5B9A\u6210\u5458\u6216\u5382\u5546");
     } else {
-      const timeoutSec = opts.timeoutSec ?? member2.timeoutSec;
+      const rawTimeoutSec = opts.timeoutSec ?? member2.timeoutSec;
+      let timeoutSec = rawTimeoutSec;
+      if (opts.deadlineMs !== void 0) {
+        const remainingMs = opts.deadlineMs - Date.now();
+        if (remainingMs <= 0) {
+          result = fail("\u6574\u6B21\u8C03\u7528\u5DF2\u8FBE\u5230\u5BBF\u4E3B\u603B\u8D85\u65F6\u4E0A\u9650\uFF0C\u505C\u6B62\u7EE7\u7EED\u515C\u5E95", true);
+          break;
+        }
+        const remainingSec = Math.max(1, Math.ceil(remainingMs / 1e3));
+        timeoutSec = rawTimeoutSec > 0 ? Math.min(rawTimeoutSec, remainingSec) : remainingSec;
+      }
       const attemptStart = Date.now();
       let system = job.system;
       let task = job.task;
@@ -23390,8 +23461,156 @@ async function runHealthCheck(config2, dataDir, providers = loadProviderCatalog(
   return { checkedAt: (/* @__PURE__ */ new Date()).toISOString(), overallOk, items };
 }
 
-// src/core/server.ts
+// src/codex/dashboard-server.ts
+import { createHash as createHash2, randomBytes, timingSafeEqual } from "node:crypto";
+import { spawn as spawn2 } from "node:child_process";
+import { chmodSync, existsSync as existsSync4, lstatSync as lstatSync2, mkdirSync as mkdirSync3, readFileSync as readFileSync6, renameSync as renameSync2, rmSync as rmSync5, writeFileSync as writeFileSync3 } from "node:fs";
+import { dirname as dirname2, join as join7 } from "node:path";
+import { fileURLToPath } from "node:url";
 var filename = fileURLToPath(import.meta.url);
+var MAX_BODY_BYTES = 512 * 1024;
+var IDLE_TIMEOUT_MS = 30 * 60 * 1e3;
+var BOOTSTRAP_TOKEN_TTL_MS = 5 * 60 * 1e3;
+function writeSecretFileAtomic(filePath, content) {
+  mkdirSync3(dirname2(filePath), { recursive: true, mode: 448 });
+  if (existsSync4(filePath) && lstatSync2(filePath).isSymbolicLink()) {
+    throw new Error(`\u654F\u611F\u8FD0\u884C\u65F6\u6587\u4EF6\u4E3A\u7B26\u53F7\u94FE\u63A5\uFF0C\u5DF2\u62D2\u7EDD\u5199\u5165\uFF1A${filePath}`);
+  }
+  const tmp = `${filePath}.tmp-${process.pid}-${randomBytes(4).toString("hex")}`;
+  writeFileSync3(tmp, content, { encoding: "utf8", flag: "wx", mode: 384 });
+  try {
+    chmodSync(tmp, 384);
+  } catch {
+  }
+  renameSync2(tmp, filePath);
+}
+function spawnDetachedSafe(command, args, opts = {}) {
+  return new Promise((resolve4) => {
+    try {
+      const child = spawn2(command, args, {
+        detached: true,
+        stdio: "ignore",
+        windowsHide: true,
+        shell: false,
+        env: opts.env
+      });
+      let settled = false;
+      child.once("error", () => {
+        if (!settled) {
+          settled = true;
+          resolve4(false);
+        }
+      });
+      child.once("spawn", () => {
+        if (!settled) {
+          settled = true;
+          child.unref();
+          resolve4(true);
+        }
+      });
+    } catch {
+      resolve4(false);
+    }
+  });
+}
+function openInBrowser(url) {
+  if (process.platform === "win32") {
+    return spawnDetachedSafe("rundll32.exe", ["url.dll,FileProtocolHandler", url]);
+  }
+  const opener = process.platform === "darwin" ? "open" : "xdg-open";
+  return spawnDetachedSafe(opener, [url]);
+}
+async function fetchJson(url, init) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 3e3);
+  try {
+    const res = await fetch(url, { ...init, signal: controller.signal });
+    const data = await res.json().catch(() => ({}));
+    return { ok: res.ok, status: res.status, data };
+  } catch {
+    return { ok: false, status: 0, data: {} };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+async function ensureCodexDashboard(dataDir = resolveDataDir(), opts = {}) {
+  const runtimeDir = join7(dataDir, "runtime");
+  const runtimeFile = join7(runtimeDir, "dashboard.json");
+  const urlFilePath = join7(runtimeDir, "dashboard-url.txt");
+  const lockPath = join7(dataDir, "dashboard.lock");
+  mkdirSync3(runtimeDir, { recursive: true, mode: 448 });
+  let activePort = 0;
+  let bootstrapToken = "";
+  const tryReuseExisting = async () => {
+    if (!existsSync4(runtimeFile)) return false;
+    try {
+      const info = JSON.parse(readFileSync6(runtimeFile, "utf8"));
+      if (!info?.port || !info?.adminToken) return false;
+      const health = await fetchJson(`http://127.0.0.1:${info.port}/healthz`);
+      if (!health.ok) return false;
+      const issued = await fetchJson(`http://127.0.0.1:${info.port}/api/issue-token`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${info.adminToken}` }
+      });
+      const token = issued.data?.token;
+      if (!issued.ok || !token) return false;
+      activePort = info.port;
+      bootstrapToken = token;
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  if (!await tryReuseExisting()) {
+    const scriptPath = opts.serverScript ?? join7(dirname2(filename), "dashboard-server.mjs");
+    if (!existsSync4(scriptPath)) {
+      throw new Error(`\u627E\u4E0D\u5230\u56DE\u73AF\u9762\u677F\u670D\u52A1\u7AEF ${scriptPath}\uFF0C\u8BF7\u5148\u8FD0\u884C npm run build`);
+    }
+    await withFileLockAsync(lockPath, async () => {
+      if (await tryReuseExisting()) return;
+      const launched = await spawnDetachedSafe(process.execPath, [scriptPath, "--data-dir", dataDir], {
+        env: { ...process.env, M3T_DATA_DIR: dataDir }
+      });
+      if (!launched) throw new Error("\u65E0\u6CD5\u62C9\u8D77\u56DE\u73AF\u63A7\u5236\u9762\u677F\u5B50\u8FDB\u7A0B");
+      const deadline = Date.now() + 5e3;
+      while (Date.now() < deadline) {
+        if (await tryReuseExisting()) break;
+        await new Promise((r) => setTimeout(r, 120));
+      }
+    });
+    if (!activePort || !bootstrapToken) {
+      throw new Error("\u56DE\u73AF\u63A7\u5236\u9762\u677F\u542F\u52A8\u8D85\u65F6\uFF0C\u8BF7\u68C0\u67E5\u672C\u673A 127.0.0.1 \u7AEF\u53E3\u6743\u9650");
+    }
+  }
+  const baseUrl = `http://127.0.0.1:${activePort}/`;
+  const fullUrl = `${baseUrl}#t=${bootstrapToken}`;
+  writeSecretFileAtomic(urlFilePath, fullUrl + "\n");
+  const shouldOpen = opts.openBrowser ?? process.env.M3T_OPEN_BROWSER !== "0";
+  const opened = shouldOpen ? await openInBrowser(fullUrl) : false;
+  return { baseUrl, opened, urlFilePath };
+}
+
+// src/core/server.ts
+function resolveHostMode(env = process.env) {
+  return env.M3T_HOST?.trim().toLowerCase() === "codex" ? "codex" : "antigravity";
+}
+function resolveRecursionDepth(env = process.env) {
+  const n = Number.parseInt(env.M3T_DEPTH ?? "0", 10);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+function resolveHostTimeoutCap(hostMode, env = process.env) {
+  if (hostMode !== "codex") return void 0;
+  const raw = Number.parseInt(env.M3T_HOST_TIMEOUT_CAP_SEC ?? "3300", 10);
+  return Number.isFinite(raw) && raw > 0 ? raw : 3300;
+}
+function clampTimeoutForHost(requested, memberDefault, hostMode, env = process.env) {
+  const cap = resolveHostTimeoutCap(hostMode, env);
+  if (!cap) return requested;
+  const base = requested ?? memberDefault ?? 0;
+  if (base <= 0 || base > cap) return cap;
+  return base;
+}
+var filename2 = fileURLToPath2(import.meta.url);
 var DASHBOARD_RESOURCE = {
   uri: "ui://multi-model-team/dashboard.html",
   mimeType: "text/html;profile=mcp-app",
@@ -23408,10 +23627,10 @@ var DASHBOARD_META = {
 };
 var APP_ONLY_META = { ui: { visibility: ["app"] } };
 function dashboardHtml() {
-  for (const file of [process.env.M3T_APP_HTML, join7(dirname2(filename), "dashboard.html")]) {
+  for (const file of [process.env.M3T_APP_HTML, join8(dirname3(filename2), "dashboard.html")]) {
     if (!file) continue;
     try {
-      return readFileSync6(file, "utf8");
+      return readFileSync7(file, "utf8");
     } catch {
     }
   }
@@ -23433,7 +23652,11 @@ function reply(text, data, isError = false) {
 function runReply(result) {
   return reply(result.output, result, ["error", "timeout"].includes(result.record.status));
 }
-function createServer(dataDir = resolveDataDir()) {
+function createServer(dataDir = resolveDataDir(), opts = {}) {
+  const envVars = opts.env ?? process.env;
+  const hostMode = opts.hostMode ?? resolveHostMode(envVars);
+  const depth = opts.depth ?? resolveRecursionDepth(envVars);
+  const isCodexHost = hostMode === "codex";
   const server = new McpServer({ name: "multi-model-team", version: "3.0.0" });
   let lastHealthCheck;
   const settings = () => ({ config: loadConfig(dataDir), dataDir, providers: loadProviderCatalog(dataDir) });
@@ -23441,17 +23664,55 @@ function createServer(dataDir = resolveDataDir()) {
     const status = getTeamStatus(dataDir);
     return { ...status, recentRuns: listRuns(dataDir, 50, status.config.security.redactSecrets), lastHealthCheck };
   };
-  const { uri, ...metadata } = DASHBOARD_RESOURCE;
-  server.registerResource("dashboard", uri, metadata, () => ({
-    contents: [{ ...DASHBOARD_RESOURCE, text: dashboardHtml() }]
-  }));
+  const guardRecursion = () => {
+    if (depth >= 1) {
+      return reply(
+        "\u5DF2\u89E6\u53D1\u9012\u5F52\u6DF1\u5EA6\u4FDD\u62A4\uFF08M3T_DEPTH=" + depth + "\uFF09\uFF1A\u5F53\u524D\u8FDB\u7A0B\u5C5E\u4E8E\u88AB\u59D4\u6D3E\u7684\u5B50\u4EE3\u7406\uFF0C\u7981\u6B62\u518D\u6B21\u8C03\u7528\u591A\u6A21\u578B\u534F\u540C\u5DE5\u5177\u3002",
+        { blockedByRecursionGuard: true, depth },
+        true
+      );
+    }
+    return void 0;
+  };
+  const withHostBudget = (args) => {
+    const cap = resolveHostTimeoutCap(hostMode, envVars);
+    if (!cap) return args;
+    return { ...args, deadlineMs: Date.now() + cap * 1e3 };
+  };
+  if (!isCodexHost) {
+    const { uri, ...metadata } = DASHBOARD_RESOURCE;
+    server.registerResource("dashboard", uri, metadata, () => ({
+      contents: [{ ...DASHBOARD_RESOURCE, text: dashboardHtml() }]
+    }));
+  }
   server.registerTool("open_dashboard", {
-    description: "\u6253\u5F00\u4E09\u6A21\u578B\u534F\u540C\u9762\u677F\uFF0C\u67E5\u770B\u6A21\u578B\u3001\u73AF\u5883\u3001\u8FDE\u901A\u72B6\u6001\u4E0E\u5386\u53F2\u3002",
+    description: isCodexHost ? "\u5728\u672C\u673A\u6D4F\u89C8\u5668\u6253\u5F00\u591A\u6A21\u578B\u534F\u540C\u53EF\u89C6\u5316\u9762\u677F\uFF08\u4EC5\u7ED1\u5B9A 127.0.0.1\uFF0C\u652F\u6301\u5957\u9910\u5207\u6362\u300115 \u5382\u5546\u914D\u7F6E\u3001\u4E00\u952E\u81EA\u68C0\u4E0E\u8131\u654F\u5386\u53F2\uFF09\u3002" : "\u6253\u5F00\u4E09\u6A21\u578B\u534F\u540C\u9762\u677F\uFF0C\u67E5\u770B\u6A21\u578B\u3001\u73AF\u5883\u3001\u8FDE\u901A\u72B6\u6001\u4E0E\u5386\u53F2\u3002",
     inputSchema: {},
-    _meta: DASHBOARD_META
-  }, () => {
+    ...isCodexHost ? {} : { _meta: DASHBOARD_META }
+  }, async () => {
+    const blocked = guardRecursion();
+    if (blocked) return blocked;
     const data = state();
-    return reply(summary(data), data);
+    if (!isCodexHost) return reply(summary(data), data);
+    try {
+      const bridge = await ensureCodexDashboard(dataDir);
+      const notice = bridge.opened ? `\u5DF2\u5728\u9ED8\u8BA4\u6D4F\u89C8\u5668\u6253\u5F00\u591A\u6A21\u578B\u534F\u540C\u63A7\u5236\u9762\u677F\uFF08${bridge.baseUrl}\uFF0C\u4EC5\u672C\u673A\u56DE\u73AF\u53EF\u8BBF\u95EE\uFF0C\u7A7A\u95F2 30 \u5206\u949F\u81EA\u52A8\u5173\u95ED\uFF09\u3002` : `\u591A\u6A21\u578B\u534F\u540C\u63A7\u5236\u9762\u677F\u5DF2\u542F\u52A8\u4E8E ${bridge.baseUrl}\uFF1B\u5982\u672A\u81EA\u52A8\u5F39\u7A97\uFF0C\u8BF7\u624B\u52A8\u4ECE\u672C\u673A\u53D7\u4FDD\u62A4\u6587\u4EF6 ${bridge.urlFilePath} \u6253\u5F00\u4E00\u6B21\u8BA4\u8BC1\u94FE\u63A5\u3002`;
+      return reply(`${notice}
+\u5F53\u524D\u9635\u5BB9\uFF1A${summary(data)}`, {
+        host: "codex",
+        baseUrl: bridge.baseUrl,
+        opened: bridge.opened,
+        urlFilePath: bridge.urlFilePath,
+        roles: data.env.roles
+      });
+    } catch (error2) {
+      return reply(
+        `\u542F\u52A8\u672C\u673A\u63A7\u5236\u9762\u677F\u5931\u8D25\uFF1A${redactSecrets(error2 instanceof Error ? error2.message : String(error2))}
+\u5F53\u524D\u9635\u5BB9\uFF1A${summary(data)}`,
+        { host: "codex", roles: data.env.roles },
+        true
+      );
+    }
   });
   const task = external_exports.string().refine((s) => !!s.trim(), "\u4EFB\u52A1\u4E0D\u80FD\u4E3A\u7A7A");
   const path = external_exports.string().min(1);
@@ -23484,34 +23745,35 @@ function createServer(dataDir = resolveDataDir()) {
   server.registerTool("ask_advisor", {
     description: "\u8BF7\u519B\u5E08\u72EC\u7ACB\u89C4\u5212\u3001\u5BA1\u67E5\u903B\u8F91\u6216\u4F18\u5316\u6587\u6848\u3002\u53EF\u6307\u5B9A\u6210\u5458\uFF0C\u9ED8\u8BA4\u6309\u5C97\u4F4D\u5019\u9009\u987A\u5E8F\u8C03\u7528\u3002",
     inputSchema: advisor2
-  }, async (args, extra) => runReply(await runAdvisor({ ...args, ...settings(), signal: extra.signal })));
+  }, async (args, extra) => guardRecursion() ?? runReply(await runAdvisor({ ...withHostBudget(args), ...settings(), signal: extra.signal })));
   server.registerTool("delegate_work", {
     description: "\u59D4\u6D3E\u4EE3\u7801\u4EFB\u52A1\u3002Codex CLI \u4F7F\u7528\u6C99\u7BB1\uFF0CAPI \u6210\u5458\u4EC5\u63D0\u4F9B\u5EFA\u8BAE\uFF0C\u4E0D\u80FD\u4FEE\u6539\u5DE5\u4F5C\u533A\u3002",
     inputSchema: worker2
-  }, async (args, extra) => runReply(await runWorker({ ...args, ...settings(), signal: extra.signal })));
+  }, async (args, extra) => guardRecursion() ?? runReply(await runWorker({ ...withHostBudget(args), ...settings(), signal: extra.signal })));
   server.registerTool("review_changes", {
     description: "\u53EA\u8BFB\u5206\u7EA7\u5BA1\u67E5\uFF0C\u8FD4\u56DE PASS \u6216 BLOCK\u3002API \u6216 Claude \u6210\u5458\u4F1A\u6536\u5230\u8131\u654F\u540E\u7684 Git \u72B6\u6001\u548C\u5DEE\u5F02\u3002",
     inputSchema: reviewer2
-  }, async (args, extra) => runReply(await runReviewer({ ...args, ...settings(), signal: extra.signal })));
+  }, async (args, extra) => guardRecursion() ?? runReply(await runReviewer({ ...withHostBudget(args), ...settings(), signal: extra.signal })));
   server.registerTool("ask_deepseek", {
     description: "ask_advisor \u7684\u517C\u5BB9\u522B\u540D\uFF0C\u652F\u6301\u65E7\u7248 DeepSeek \u6A21\u5F0F\u3002",
     inputSchema: { ...advisor2, mode: deepSeekModeSchema.optional() }
-  }, async (args, extra) => runReply(await askDeepSeek({ ...args, ...settings(), signal: extra.signal })));
+  }, async (args, extra) => guardRecursion() ?? runReply(await askDeepSeek({ ...withHostBudget(args), ...settings(), signal: extra.signal })));
   server.registerTool("run_gpt_worker", {
     description: "delegate_work \u7684\u517C\u5BB9\u522B\u540D\uFF0C\u652F\u6301\u65E7\u7248 GPT \u6A21\u5F0F\u3002",
     inputSchema: { ...worker2, mode: gptModeSchema.optional() }
-  }, async (args, extra) => runReply(await runGptWorker({ ...args, ...settings(), signal: extra.signal })));
+  }, async (args, extra) => guardRecursion() ?? runReply(await runGptWorker({ ...withHostBudget(args), ...settings(), signal: extra.signal })));
   server.registerTool("run_gpt_review", {
     description: "review_changes \u7684\u517C\u5BB9\u522B\u540D\uFF0CAPI \u6216 Claude \u6210\u5458\u4F1A\u6536\u5230\u8131\u654F Git \u5DEE\u5F02\u3002",
     inputSchema: { ...reviewer2, mode: gptModeSchema.optional() }
-  }, async (args, extra) => runReply(await runGptReview({ ...args, ...settings(), signal: extra.signal })));
+  }, async (args, extra) => guardRecursion() ?? runReply(await runGptReview({ ...withHostBudget(args), ...settings(), signal: extra.signal })));
   server.registerTool("get_team_status", {
     description: "\u67E5\u770B\u5F53\u524D\u6A21\u578B\u914D\u7F6E\u4E0E\u672C\u5730\u73AF\u5883\u63A2\u6D4B\u7ED3\u679C\u3002",
     inputSchema: {}
   }, () => {
     const status = getTeamStatus(dataDir);
-    return reply(summary(status), { config: status.config, env: status.env });
+    return reply(summary(status), { config: status.config, env: status.env, hostMode, depth });
   });
+  if (isCodexHost) return server;
   server.registerTool("app_get_state", {
     description: "\u5237\u65B0\u9762\u677F\u6570\u636E",
     inputSchema: {},
@@ -23596,7 +23858,7 @@ async function main(argv) {
   const server = createServer(resolveDataDir(cliDataDir(argv)));
   await server.connect(new StdioServerTransport());
 }
-if (process.argv[1] && existsSync4(process.argv[1]) && realpathSync2(process.argv[1]) === realpathSync2(filename)) {
+if (process.argv[1] && existsSync5(process.argv[1]) && realpathSync2(process.argv[1]) === realpathSync2(filename2)) {
   main(process.argv.slice(2)).catch((error2) => {
     process.stderr.write(redactSecrets(String(error2)) + "\n");
     process.exitCode = 1;
@@ -23606,7 +23868,11 @@ export {
   APP_ONLY_META,
   DASHBOARD_META,
   DASHBOARD_RESOURCE,
+  clampTimeoutForHost,
   cliDataDir,
   createServer,
-  getTeamStatus
+  getTeamStatus,
+  resolveHostMode,
+  resolveHostTimeoutCap,
+  resolveRecursionDepth
 };
