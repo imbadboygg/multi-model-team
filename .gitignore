@@ -1,0 +1,11 @@
+node_modules/
+.DS_Store
+Thumbs.db
+*.log
+.m3t/
+coverage/
+.env
+.env.*
+providers.local.json
+*.bak*
+__pycache__/

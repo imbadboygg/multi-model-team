@@ -1,0 +1,6 @@
+# dsh-multi-model-team —— DeepSeek Harness bundle patch
+# 安装命令（本地开发）：
+#   dsh plugin --profile desktop add "link:<仓库路径>/dsh"
+- insert:
+    - id: dsh-multi-model-team
+      name: dsh-multi-model-team

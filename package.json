@@ -1,0 +1,27 @@
+{
+  "name": "multi-model-team",
+  "version": "3.0.0",
+  "description": "Antigravity MCP App plugin for flexible multi-AI collaboration (Codex, Claude, DeepSeek, Qwen, Kimi, GLM, Doubao, OpenRouter, Ollama & Clipboard).",
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build:server": "node esbuild.config.mjs --server",
+    "build:ui": "node esbuild.config.mjs --ui",
+    "build:dsh": "node esbuild.config.mjs --dsh",
+    "build": "node esbuild.config.mjs",
+    "test": "node --import tsx --test tests/*.test.ts",
+    "install:plugin": "node scripts/install.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.0.0",
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "esbuild": "^0.25.4",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.3"
+  }
+}
