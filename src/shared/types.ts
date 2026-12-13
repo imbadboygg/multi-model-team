@@ -1,5 +1,5 @@
 /**
- * v3.0 通用多模型协同插件共享类型契约（src/core 与 src/ui 的唯一事实源）
+ * v3.1 通用多模型协同插件共享类型契约（src/core 与 src/ui 的唯一事实源）
  * 支持自由增删任意 AI 成员、岗位自由指派与兜底链、以及 v1(v2.0) 配置自动迁移。
  */
 
@@ -15,19 +15,20 @@ export type EffortLevel =
 export type AdapterKind =
   | "codex-cli"
   | "claude-cli"
+  | "gemini-cli"
   | "openai-chat"
   | "anthropic-messages"
   | "clipboard";
 
 export type Capability = "chat" | "read-dir" | "write-sandbox" | "review";
-export type ProviderCategory = "cli" | "cloud-cn" | "cloud-global" | "local" | "manual";
+export type ProviderCategory = "cli" | "cloud-cn" | "cloud-global" | "local" | "manual" | "subscription";
 export type RoleId = "advisor" | "worker" | "reviewer";
 export type AdvisorTaskRole = "plan" | "review-logic" | "copy";
 export type DeepSeekRole = AdvisorTaskRole;
 export type DeepSeekProviderMode = "auto" | "claude-deepseek" | "deepseek-api" | "clipboard";
 export type GptProviderMode = "auto" | "codex" | "openai-api";
 export type SandboxMode = "workspace-write" | "read-only";
-export type TeamPresetId = "codex-deepseek" | "cn-cloud" | "global-flagship" | "local-free";
+export type TeamPresetId = "codex-deepseek" | "cn-cloud" | "global-flagship" | "local-free" | "subscription-cli" | "cn-coding";
 export type CapabilityMode = "read-only" | "workspace-write" | "suggest" | "clipboard";
 
 export interface ProviderSpec {
@@ -36,6 +37,10 @@ export interface ProviderSpec {
   labelEn: string;
   category: ProviderCategory;
   adapter: AdapterKind;
+  billingKind?: "subscription" | "api" | "free";
+  docsUrl?: string;
+  loginCommand?: string;
+  badge?: string;
   baseUrl?: string;
   credentialEnv?: string;
   apiKeyRequired?: boolean;
@@ -145,6 +150,38 @@ export interface RoleStatus {
   candidates: string[];
 }
 
+export type SecretSource = "env" | "vault" | "none";
+
+export interface DiscoveredSubscription {
+  providerId: string;
+  label: string;
+  installed: boolean;
+  loggedIn: boolean;
+  detectedPath: string | null;
+  loginCommand: string;
+  alreadyInMembers: boolean;
+}
+
+export interface SubscriptionDiscovery {
+  scannedAt: string;
+  cliSubscriptions: DiscoveredSubscription[];
+  localServices: Array<{
+    providerId: "ollama" | "lmstudio";
+    label: string;
+    baseUrl: string;
+    reachable: boolean;
+    models: string[];
+    alreadyInMembers: boolean;
+  }>;
+  configuredCodingPlans: Array<{
+    providerId: string;
+    label: string;
+    credentialEnv: string;
+    source: SecretSource;
+    alreadyInMembers: boolean;
+  }>;
+}
+
 export interface EnvironmentProbe {
   platform: "win32" | "darwin" | "linux" | string;
   nodeVersion: string;
@@ -154,6 +191,11 @@ export interface EnvironmentProbe {
   codexPath: string | null;
   claudePath: string | null;
   codexLoggedIn: boolean;
+  geminiPath: string | null;
+  geminiLoggedIn: boolean;
+  claudeLoggedIn: boolean;
+  vaultBackend: string;
+  secretSources: Record<string, SecretSource>;
   claudeUsesDeepSeek: boolean;
   codexCachedModels: string[];
   members: MemberProbe[];
@@ -222,6 +264,7 @@ export interface DashboardState {
   env: EnvironmentProbe;
   recentRuns: RunRecord[];
   lastHealthCheck?: HealthCheckResult;
+  discovery?: SubscriptionDiscovery;
 }
 
 export const DEFAULT_CONFIG: PluginConfig = {

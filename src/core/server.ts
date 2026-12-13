@@ -3,6 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import type { DashboardState, HealthCheckResult, RunRecord } from "../shared/types.js";
@@ -19,11 +20,12 @@ import {
   saveConfig,
   timeoutSchema,
 } from "./config.js";
-import { probeEnvironment } from "./envprobe.js";
+import { discoverLocalSubscriptions, probeEnvironment } from "./envprobe.js";
 import { probeSingleMember, runHealthCheck } from "./health.js";
 import { askDeepSeek, runAdvisor, runGptReview, runGptWorker, runReviewer, runWorker } from "./providers/engine.js";
-import { loadProviderCatalog, TEAM_PRESETS } from "./providers/catalog.js";
-import { redactSecrets } from "./security.js";
+import { loadProviderCatalog, presetSchema, TEAM_PRESETS } from "./providers/catalog.js";
+import { redactSecrets, redactStructured } from "./security.js";
+import { getVaultBackendInfo } from "./secrets.js";
 import { clearHistory, getRunDetail, listRuns } from "./store.js";
 import { ensureCodexDashboard } from "../codex/dashboard-server.js";
 
@@ -94,6 +96,31 @@ function summary({ env }: Pick<DashboardState, "env">) {
   ).join(" · ");
 }
 
+// Cover SDK-generated validation errors as well as successful tool results.
+class TeamServer extends McpServer {
+  private readonly dir: string;
+  constructor(dir: string) {
+    super({ name: "multi-model-team", version: "3.1.0" });
+    this.dir = dir;
+  }
+
+  override connect(transport: Transport) {
+    const send = transport.send.bind(transport);
+    transport.send = (message, options) => {
+      if ("result" in message && ("content" in message.result || "structuredContent" in message.result)) {
+        try {
+          getVaultBackendInfo(this.dir);
+          message = { ...message, result: redactStructured(message.result) };
+        } catch {
+          message = { ...message, result: reply("无法安全读取凭据库", {}, true) };
+        }
+      }
+      return send(message, options);
+    };
+    return super.connect(transport);
+  }
+}
+
 function reply(text: string, data: object, isError = false): CallToolResult {
   return { content: [{ type: "text", text }], structuredContent: { ...data }, ...(isError && { isError }) };
 }
@@ -110,7 +137,7 @@ export function createServer(
   const hostMode = opts.hostMode ?? resolveHostMode(envVars);
   const depth = opts.depth ?? resolveRecursionDepth(envVars);
   const isCodexHost = hostMode === "codex";
-  const server = new McpServer({ name: "multi-model-team", version: "3.0.0" });
+  const server = new TeamServer(dataDir);
   let lastHealthCheck: HealthCheckResult | undefined;
   const settings = () => ({ config: loadConfig(dataDir), dataDir, providers: loadProviderCatalog(dataDir) });
   const state = (): DashboardState => {
@@ -142,36 +169,30 @@ export function createServer(
     }));
   }
 
+  const fallbackCommand = "node scripts/add-subscription.mjs --open-panel";
+  async function launchPanel() {
+    let opened = false;
+    try { ({ opened } = await ensureCodexDashboard(dataDir)); }
+    catch { /* Do not disclose broker errors, paths or launch arguments. */ }
+    return reply(opened ? "已在默认浏览器打开本机控制面板。" : "请在本机终端运行 " + fallbackCommand,
+      { opened, fallbackCommand });
+  }
+
   server.registerTool("open_dashboard", {
     description: isCodexHost
-      ? "在本机浏览器打开多模型协同可视化面板（仅绑定 127.0.0.1，支持套餐切换、15 厂商配置、一键自检与脱敏历史）。"
+      ? "在本机浏览器打开多模型协同面板，支持订阅配置、套餐切换、自检与脱敏历史。"
       : "打开三模型协同面板，查看模型、环境、连通状态与历史。",
     inputSchema: {},
     ...(isCodexHost ? {} : { _meta: DASHBOARD_META }),
   }, async () => {
     const blocked = guardRecursion();
     if (blocked) return blocked;
+    if (isCodexHost) return launchPanel();
     const data = state();
-    if (!isCodexHost) return reply(summary(data), data);
-    try {
-      const bridge = await ensureCodexDashboard(dataDir);
-      const notice = bridge.opened
-        ? `已在默认浏览器打开多模型协同控制面板（${bridge.baseUrl}，仅本机回环可访问，空闲 30 分钟自动关闭）。`
-        : `多模型协同控制面板已启动于 ${bridge.baseUrl}；如未自动弹窗，请手动从本机受保护文件 ${bridge.urlFilePath} 打开一次认证链接。`;
-      return reply(`${notice}\n当前阵容：${summary(data)}`, {
-        host: "codex",
-        baseUrl: bridge.baseUrl,
-        opened: bridge.opened,
-        urlFilePath: bridge.urlFilePath,
-        roles: data.env.roles,
-      });
-    } catch (error) {
-      return reply(
-        `启动本机控制面板失败：${redactSecrets(error instanceof Error ? error.message : String(error))}\n当前阵容：${summary(data)}`,
-        { host: "codex", roles: data.env.roles },
-        true,
-      );
-    }
+    // Full endpoint metadata is available to the app through app_get_state.
+    const providers = data.providers.map(({ baseUrl, docsUrl, ...p }) => p);
+    return redactStructured(reply(summary(data), { ...data, providers }),
+      s => s.replace(/\b[a-z][\w+.-]*:\/\/[^\s]+/gi, "[REDACTED]"));
   });
 
   const task = z.string().refine(s => !!s.trim(), "任务不能为空");
@@ -226,12 +247,25 @@ export function createServer(
   // Codex 宿主模式仅暴露上述 8 个协同工具，不向模型暴露 app_* 内部面板修改接口（由回环 Web 面板独立鉴权调用）
   if (isCodexHost) return server;
 
+  server.registerTool("app_discover_subscriptions", {
+    description: "只读扫描本机 CLI 订阅、编程套餐及本地模型服务。", inputSchema: {}, _meta: APP_ONLY_META,
+    annotations: { readOnlyHint: true },
+  }, async () => {
+    const { config, providers } = settings();
+    return reply("扫描完成", await discoverLocalSubscriptions(dataDir, config, providers));
+  });
+
+  server.registerTool("app_open_vault_panel", {
+    description: "在本机浏览器打开凭据与中转服务配置面板。", inputSchema: {}, _meta: APP_ONLY_META,
+  }, async () => guardRecursion() ?? launchPanel());
+
   server.registerTool("app_get_state", {
     description: "刷新面板数据", inputSchema: {}, _meta: APP_ONLY_META,
   }, () => reply("面板已更新", state()));
 
   function changeConfig(update: () => void) {
     try {
+      getVaultBackendInfo(dataDir);
       update();
       lastHealthCheck = undefined;
       return reply("配置已保存", state());
@@ -247,7 +281,7 @@ export function createServer(
 
   server.registerTool("app_apply_preset", {
     description: "应用团队预设，保留语言与安全设置。",
-    inputSchema: { presetId: z.enum(["codex-deepseek", "cn-cloud", "global-flagship", "local-free"]), expectedRevision },
+    inputSchema: { presetId: presetSchema, expectedRevision },
     _meta: APP_ONLY_META,
   }, args => changeConfig(() => applyTeamPreset(dataDir, args.presetId, args.expectedRevision)));
 

@@ -5,7 +5,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
-import { spawnSync } from "node:child_process";
+import { runNode } from "./helpers.js";
 import test from "node:test";
 import { appendRun } from "../src/core/store.js";
 import {
@@ -120,7 +120,7 @@ test("DSH Web API enforces fail-closed trust fence, optimistic config lock, reda
     await handler(rState.req, rState.res);
     assert.equal(rState.read().statusCode, 200);
     const st = rState.read().json.state;
-    assert.equal(st.providers.length, 15);
+    assert.equal(st.providers.length, 20);
     assert.ok(st.configRevision);
 
     // 5. POST /config 拒绝过期版本与特权字段
@@ -179,7 +179,7 @@ test("DSH Web API enforces fail-closed trust fence, optimistic config lock, reda
     assert.equal(getDshDashboardState(dir).recentRuns.length, 0);
 
     // 8. 客户端 JS 语法合法
-    const chk = spawnSync(process.execPath, ["--check", "dsh/lib/client.js"], { encoding: "utf8" });
+    const chk = runNode(["--check", "dsh/lib/client.js"]);
     assert.equal(chk.status, 0, chk.stderr);
   } finally {
     rmSync(dir, { recursive: true, force: true });

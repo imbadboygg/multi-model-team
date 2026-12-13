@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { describe, it } from "node:test";
@@ -14,7 +13,7 @@ import {
   resolveHostMode,
   resolveRecursionDepth,
 } from "../src/core/server.js";
-import { fixture } from "./helpers.js";
+import { fixture, runNode } from "./helpers.js";
 
 const REPO_ROOT = resolve(import.meta.dirname, "..");
 
@@ -64,10 +63,7 @@ describe("Codex 宿主运行层与防递归护栏", () => {
   });
 
   it("B4 回归：打包后的 dist/server.mjs --help 绝不触发 dashboard-server 双入口", () => {
-    const res = spawnSync(process.execPath, [join(REPO_ROOT, "dist", "server.mjs"), "--help"], {
-      encoding: "utf8",
-      windowsHide: true,
-    });
+    const res = runNode([join(REPO_ROOT, "dist", "server.mjs"), "--help"]);
     assert.equal(res.status, 0);
     assert.match(res.stderr, /Usage: node server\.mjs/);
     assert.equal(res.stderr.includes("dashboard-server.mjs"), false);
@@ -90,14 +86,14 @@ describe("Codex 宿主运行层与防递归护栏", () => {
     assert.match(expired.output, /总超时上限|不可用|失败/);
   });
 
-  it("M3T_HOST=codex 仅暴露 8 个对外协同工具，隐藏 7 个 app_* 内部写接口", async (t) => {
+  it("M3T_HOST=codex 仅暴露 8 个对外协同工具，隐藏 9 个 app_* 内部接口", async (t) => {
     const dataDir = fixture(t);
     const agy = await connectTestServer(dataDir, { hostMode: "antigravity", depth: 0 });
     const codex = await connectTestServer(dataDir, { hostMode: "codex", depth: 0 });
     try {
       const agyTools = (await agy.client.listTools()).tools.map((tool) => tool.name);
       const codexTools = (await codex.client.listTools()).tools.map((tool) => tool.name);
-      assert.equal(agyTools.length, 15);
+      assert.equal(agyTools.length, 17);
       assert.equal(codexTools.length, 8);
       assert.equal(codexTools.some((name) => name.startsWith("app_")), false);
       for (const required of [

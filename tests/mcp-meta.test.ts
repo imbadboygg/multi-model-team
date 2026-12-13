@@ -28,11 +28,11 @@ test("both CLI data directory syntaxes are supported", () => {
   assert.throws(() => cliDataDir(["--data-dir"]));
 });
 
-test("tools/list carries UI entrypoints and eight model tools and seven app-only tools", async t => {
+test("tools/list carries UI entrypoints and eight model tools and nine app-only tools", async t => {
   const { client } = await connect(t);
   const { tools } = await client.listTools();
   const byName = new Map(tools.map(tool => [tool.name, tool]));
-  assert.equal(byName.size, 15);
+  assert.equal(byName.size, 17);
   assert.deepEqual(DASHBOARD_META, {
     ui: { resourceUri: "ui://multi-model-team/dashboard.html" },
     "com.google.antigravity/ui": { entrypoints: [
@@ -42,7 +42,8 @@ test("tools/list carries UI entrypoints and eight model tools and seven app-only
   assert.deepEqual(byName.get("open_dashboard")?._meta, DASHBOARD_META);
   assert.deepEqual(byName.get("open_dashboard")?.inputSchema.required ?? [], []);
   assert.deepEqual(APP_ONLY_META, { ui: { visibility: ["app"] } });
-  for (const name of ["app_get_state", "app_save_config", "app_apply_preset", "app_probe_member", "app_run_health_check", "app_get_run_detail", "app_clear_history"]) {
+  for (const name of ["app_get_state", "app_save_config", "app_apply_preset", "app_probe_member", "app_run_health_check",
+    "app_get_run_detail", "app_clear_history", "app_discover_subscriptions", "app_open_vault_panel"]) {
     assert.deepEqual(byName.get(name)?._meta, APP_ONLY_META);
   }
   for (const [name, required] of Object.entries({
@@ -103,8 +104,8 @@ test("MCP validates privileged edits and stale presets, probes one member and ru
   const call = async (name: string, args = {}) => CallToolResultSchema.parse(await client.callTool({ name, arguments: args }));
   const states = await call("app_get_state");
   const state = states.structuredContent as unknown as DashboardState;
-  assert.equal(state.providers.length, 15);
-  assert.equal(state.presets.length, 4);
+  assert.equal(state.providers.length, 20);
+  assert.equal(state.presets.length, 6);
   const expectedRevision = state.configRevision;
   const file = join(dir, "providers.local.json");
   writeFileSync(file, "[]");

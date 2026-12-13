@@ -19,7 +19,7 @@ async function check(
   if (!provider || !probe.available || probe.adapter === "clipboard") return item;
   try {
     const result = await invokeMember({
-      member, probe, provider, role: "advisor", model: member.model, signal, health: true,
+      dataDir: env.dataDir, member, probe, provider, role: "advisor", model: member.model, signal, health: true,
       timeoutSec: Math.min(member.timeoutSec || 45, 45), effort: "low",
       system: "Reply briefly.", task: "只回复 OK，不使用工具，不读写文件。",
     });

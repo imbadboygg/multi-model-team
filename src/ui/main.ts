@@ -14,6 +14,8 @@ import type {
   ProviderSpec,
   RoleId,
   RunDetail,
+  SecretSource,
+  SubscriptionDiscovery,
   TeamPresetId,
 } from "../shared/types";
 import { DEFAULT_CONFIG } from "../shared/types";
@@ -70,7 +72,7 @@ const TEXT = {
     quickPlan: "让军师背靠背出方案",
     quickWorker: "派执行员写独立模块",
     quickReview: "让审查员检查改动",
-    addMemberTitle: "添加新的 AI 成员（15 个内置厂商任选）",
+    addMemberTitle: "添加新的 AI 成员（订阅套餐优先 · 免配环境变量）",
     addMemberBtn: "添加到成员池",
     memberNameLabel: "成员名称",
     modelLabel: "模型名",
@@ -84,7 +86,26 @@ const TEXT = {
     secUiTitle: "安全与界面偏好",
     redactLabel: "历史落盘与展示时自动脱敏密钥（强烈推荐开启）",
     langLabel: "面板语言",
-    keysSafety: "安全红线：密钥只从本机环境变量或 CLI 登录态读取，绝不落盘；自定义私有端点仅支持在本机 providers.local.json 中人工配置。",
+    keysSafety: "安全红线：密钥绝不写入 config.json，也不会通过 MCP 工具暴露给大模型；可在本机安全密钥仓（免重启）或环境变量中配置。",
+    scanSubs: "扫描本机订阅",
+    scanningSubs: "扫描中…",
+    subRadarTitle: "本机已有订阅 & 本地模型（零配置一键接入）",
+    openVaultBtn: "打开本机安全录入窗口（免配环境变量）",
+    copyWizardBtn: "复制终端一键向导命令",
+    saveVaultBtn: "存入本机密钥仓（免重启）",
+    clearVaultBtn: "清除密钥仓",
+    vaultSavedToast: "已加密存入本机密钥仓，无需重启即生效",
+    vaultDeletedToast: "已从本机密钥仓移除",
+    addRelayTitle: "+ 添加自定义订阅 / 中转站",
+    saveRelayBtn: "保存中转并生效",
+    relaySavedToast: "已保存自定义订阅中转",
+    relayRemovedToast: "已移除自定义中转",
+    quickAddBtn: "+ 一键加入",
+    alreadyAdded: "已在成员池",
+    copyLoginBtn: "复制登录命令",
+    groupSubs: "会员订阅 & Coding Plan（最省钱）",
+    groupCloud: "按量云端 API",
+    groupLocal: "本地免费 & 网页兜底",
     allRuns: "全部",
     filterAdvisor: "军师",
     filterWorker: "执行",
@@ -136,7 +157,7 @@ const TEXT = {
     quickPlan: "Back-to-back Plan with Advisor",
     quickWorker: "Delegate Module to Worker",
     quickReview: "Review Changes with Reviewer",
-    addMemberTitle: "Add a New AI Member (15 Built-in Providers)",
+    addMemberTitle: "Add a New AI Member (Subscriptions First · Zero Env Hassle)",
     addMemberBtn: "Add Member",
     memberNameLabel: "Display Name",
     modelLabel: "Model ID",
@@ -150,7 +171,26 @@ const TEXT = {
     secUiTitle: "Security & UI Preferences",
     redactLabel: "Redact API keys & tokens in stored and displayed history (recommended)",
     langLabel: "Dashboard Language",
-    keysSafety: "Security guardrail: API keys are read only from host env vars or CLI logins. Custom private endpoints must be registered locally in providers.local.json.",
+    keysSafety: "Security guardrail: secrets are never stored in config.json or exposed to LLM MCP tools. Save them via the local encrypted vault (no restart) or host env vars.",
+    scanSubs: "Scan Local Subscriptions",
+    scanningSubs: "Scanning…",
+    subRadarTitle: "Detected Local Subscriptions & Free Models",
+    openVaultBtn: "Open Local Secure Vault Window",
+    copyWizardBtn: "Copy CLI Setup Command",
+    saveVaultBtn: "Save to Local Vault (Instant)",
+    clearVaultBtn: "Clear Vault Key",
+    vaultSavedToast: "Saved encrypted to local vault — active immediately",
+    vaultDeletedToast: "Removed from local vault",
+    addRelayTitle: "+ Add Custom Subscription Relay",
+    saveRelayBtn: "Save Relay",
+    relaySavedToast: "Custom subscription relay saved",
+    relayRemovedToast: "Custom relay removed",
+    quickAddBtn: "+ Quick Add",
+    alreadyAdded: "Added",
+    copyLoginBtn: "Copy Login Cmd",
+    groupSubs: "Subscriptions & Coding Plans",
+    groupCloud: "Pay-as-you-go Cloud APIs",
+    groupLocal: "Local Free & Manual Relay",
     allRuns: "All",
     filterAdvisor: "Advisor",
     filterWorker: "Worker",
@@ -179,15 +219,19 @@ let memberProbeResults: Record<string, HealthCheckItem> = {};
 let isSaving = false;
 let pendingPresetId: TeamPresetId | null = null;
 let confirmClearPending = false;
-let newProviderId = "qwen";
-let newMemberName = "通义千问";
-let newMemberModel = "qwen-plus";
+let newProviderId = "bailian-coding";
+let newMemberName = "阿里云百炼 Coding Plan";
+let newMemberModel = "qwen3-coder-plus";
 let newMemberEffort: EffortLevel = "high";
+let discovery: SubscriptionDiscovery | null = null;
+let isScanningSubs = false;
+let isMutatingVault = false;
+let showRelayDrawer = false;
 let toastTimer: number | undefined;
 let toastMessage = "";
 let canSendMessage = false;
 
-const app = new App({ name: "multi-model-team", version: "3.0.0" }, {});
+const app = new App({ name: "multi-model-team", version: "3.1.0" }, {});
 const isHttpMode = Boolean((window as unknown as { __M3T_HTTP_MODE__?: boolean }).__M3T_HTTP_MODE__);
 const PROOF_STORAGE_KEY = "m3t_dash_proof";
 let httpSessionProof = "";
@@ -538,6 +582,336 @@ function addNewMemberToDraft() {
   render();
 }
 
+async function callHttpBroker<T>(
+  path: "/api/secret" | "/api/provider" | "/api/discover",
+  method: "POST" | "DELETE",
+  body: Record<string, unknown>,
+): Promise<{ ok: boolean; error?: string; data?: T }> {
+  const res = await fetch(path, {
+    method,
+    credentials: "same-origin",
+    headers: {
+      "Content-Type": "application/json",
+      "X-M3T-Request": "1",
+      "X-M3T-Proof": httpSessionProof,
+    },
+    body: JSON.stringify(body),
+  });
+  const data = (await res.json().catch(() => ({}))) as T & { ok?: boolean; error?: string };
+  if (!res.ok) return { ok: false, error: data.error || `HTTP ${res.status}` };
+  return { ok: true, data };
+}
+
+async function copyText(text: string) {
+  try {
+    await navigator.clipboard.writeText(text);
+    showToast(t().copiedToast);
+  } catch {
+    showToast(text);
+  }
+}
+
+async function handleDiscoverSubscriptions(silent = false) {
+  isScanningSubs = true;
+  if (!silent) render();
+  try {
+    if (isHttpMode) {
+      const res = await callHttpBroker<{ discovery?: SubscriptionDiscovery }>("/api/discover", "POST", {});
+      if (res.ok && res.data?.discovery) {
+        discovery = res.data.discovery;
+      } else if (!silent) {
+        showToast(res.error || "扫描失败");
+      }
+    } else {
+      const res = await callPanelTool<SubscriptionDiscovery>("app_discover_subscriptions", {});
+      if (!res.isError && res.structuredContent) {
+        discovery = res.structuredContent;
+      } else if (!silent) {
+        showToast(extractToolError(res, "扫描失败"));
+      }
+    }
+  } catch (err) {
+    if (!silent) showToast(`扫描失败: ${err instanceof Error ? err.message : String(err)}`);
+  } finally {
+    isScanningSubs = false;
+    render();
+  }
+}
+
+async function handleOpenVaultPanel() {
+  try {
+    const res = await callPanelTool<{ opened?: boolean; fallbackCommand?: string }>("app_open_vault_panel", {});
+    if (res.isError) {
+      showToast(extractToolError(res, "打开安全录入窗口失败，请在终端运行 node scripts/add-subscription.mjs"));
+      return;
+    }
+    const text = res.content?.find((c) => c.type === "text" && c.text)?.text;
+    showToast(text || (isEn() ? "Opened local secure vault window in browser" : "已在浏览器打开本机安全录入窗口"));
+  } catch {
+    showToast(isEn() ? "Run: node scripts/add-subscription.mjs" : "请在终端运行：node scripts/add-subscription.mjs");
+  }
+}
+
+async function handleSaveVaultSecret(envName: string, inputEl: HTMLInputElement | null) {
+  const value = inputEl?.value.trim() ?? "";
+  if (!value) {
+    showToast(isEn() ? "Please paste a valid key first" : "请先粘贴有效密钥");
+    return;
+  }
+  isMutatingVault = true;
+  render();
+  try {
+    const res = await callHttpBroker<{ state?: DashboardState }>("/api/secret", "POST", { envName, value });
+    if (inputEl) inputEl.value = "";
+    if (!res.ok) {
+      showToast(res.error || "保存密钥失败");
+      return;
+    }
+    if (res.data?.state?.config) syncFromState(res.data.state);
+    void handleDiscoverSubscriptions(true);
+    showToast(`${envName}: ${t().vaultSavedToast}`);
+  } finally {
+    isMutatingVault = false;
+    render();
+  }
+}
+
+async function handleDeleteVaultSecret(envName: string) {
+  isMutatingVault = true;
+  render();
+  try {
+    const res = await callHttpBroker<{ state?: DashboardState }>("/api/secret", "DELETE", { envName });
+    if (!res.ok) {
+      showToast(res.error || "清除密钥失败");
+      return;
+    }
+    if (res.data?.state?.config) syncFromState(res.data.state);
+    void handleDiscoverSubscriptions(true);
+    showToast(`${envName}: ${t().vaultDeletedToast}`);
+  } finally {
+    isMutatingVault = false;
+    render();
+  }
+}
+
+async function handleSaveCustomRelay() {
+  const get = (id: string) => (document.getElementById(id) as HTMLInputElement | HTMLSelectElement | null)?.value.trim() ?? "";
+  const label = get("relay-label");
+  const rawId = get("relay-id") || label.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "") || `sub-${Date.now().toString(36)}`;
+  const baseUrl = get("relay-url");
+  const adapter = get("relay-adapter") === "anthropic-messages" ? "anthropic-messages" : "openai-chat";
+  const defaultModel = get("relay-model");
+  const credentialEnv = get("relay-env").toUpperCase();
+  const secretEl = document.getElementById("relay-secret") as HTMLInputElement | null;
+  const secretValue = secretEl?.value.trim() ?? "";
+  if (!label || !baseUrl || !defaultModel) {
+    showToast(isEn() ? "Name, Base URL and Model are required" : "名称、端点地址和默认模型不能为空");
+    return;
+  }
+  if (secretValue && !credentialEnv) {
+    showToast(isEn() ? "Credential Env Name is required when saving a key" : "保存密钥时请填写凭据变量名（如 MY_SUB_API_KEY）");
+    return;
+  }
+  const payload: Record<string, unknown> = {
+    id: rawId,
+    label,
+    category: "subscription",
+    adapter,
+    baseUrl,
+    defaultModel,
+    ...(credentialEnv ? { credentialEnv } : { apiKeyRequired: false }),
+    ...(secretValue ? { secretValue } : {}),
+  };
+  isMutatingVault = true;
+  render();
+  try {
+    const res = await callHttpBroker<{ providerId?: string; state?: DashboardState }>("/api/provider", "POST", payload);
+    if (secretEl) secretEl.value = "";
+    if (!res.ok) {
+      showToast(res.error || "保存中转失败，请检查地址（需 https:// 或本机回环）与变量名格式（*_API_KEY）");
+      return;
+    }
+    showRelayDrawer = false;
+    if (res.data?.state?.config) syncFromState(res.data.state);
+    if (res.data?.providerId) {
+      newProviderId = res.data.providerId;
+      newMemberName = label;
+      newMemberModel = defaultModel;
+    }
+    showToast(t().relaySavedToast);
+  } finally {
+    isMutatingVault = false;
+    render();
+  }
+}
+
+async function handleDeleteCustomRelay(id: string) {
+  isMutatingVault = true;
+  render();
+  try {
+    const res = await callHttpBroker<{ state?: DashboardState }>("/api/provider", "DELETE", { id });
+    if (!res.ok) {
+      showToast(res.error || "移除自定义中转失败");
+      return;
+    }
+    if (res.data?.state?.config) syncFromState(res.data.state);
+    if (newProviderId === id && state?.providers[0]) {
+      newProviderId = state.providers[0].id;
+      newMemberName = isEn() ? state.providers[0].labelEn : state.providers[0].label;
+      newMemberModel = state.providers[0].defaultModel;
+    }
+    showToast(t().relayRemovedToast);
+  } finally {
+    isMutatingVault = false;
+    render();
+  }
+}
+
+async function quickAddDiscoveredProvider(providerId: string, modelOverride?: string) {
+  const spec = providerById(providerId);
+  if (!spec) return;
+  if (draftConfig.members.length >= 20) {
+    showToast("最多支持 20 个 AI 成员");
+    return;
+  }
+  const baseSlug = providerId.replace(/[^a-z0-9-]/gi, "-").toLowerCase();
+  const used = new Set(draftConfig.members.map((m) => m.id));
+  let id = baseSlug;
+  let idx = 1;
+  while (used.has(id)) {
+    idx++;
+    id = `${baseSlug}-${idx}`;
+  }
+  draftConfig.members.push({
+    id,
+    name: isEn() ? spec.labelEn : spec.label,
+    providerId: spec.id,
+    model: modelOverride || spec.defaultModel,
+    timeoutSec: 0,
+    enabled: true,
+    ...(spec.supportsEffort ? { effort: "high" } : {}),
+  });
+  await handleSaveConfig();
+  void handleDiscoverSubscriptions(true);
+}
+
+function secretSourceBadge(envName: string | null | undefined): string {
+  if (!envName || !state) return "";
+  const src: SecretSource = state.env.secretSources?.[envName] ?? (state.env.detectedCredentials[envName] ? "env" : "none");
+  if (src === "env") return `<span class="badge badge-ok mono">ENV ✓</span>`;
+  if (src === "vault") return `<span class="badge badge-ok pill-vault">🔒 ${isEn() ? "Vault ✓" : "密钥仓 ✓"}</span>`;
+  return `<span class="badge badge-warn">${isEn() ? "Key needed" : "待配凭据"}</span>`;
+}
+
+function renderSubscriptionRadar(): string {
+  const tr = t();
+  const st = state!;
+  const vaultLabel =
+    st.env.vaultBackend === "windows-dpapi"
+      ? (isEn() ? "Windows DPAPI Vault" : "Windows DPAPI 加密仓")
+      : (isEn() ? "AES-256-GCM 0600 Vault" : "AES-256-GCM 0600 加密仓");
+
+  const cliItems = discovery?.cliSubscriptions ?? [
+    {
+      providerId: "codex-cli",
+      label: "Codex CLI (ChatGPT)",
+      installed: Boolean(st.env.codexPath),
+      loggedIn: st.env.codexLoggedIn,
+      detectedPath: st.env.codexPath,
+      loginCommand: "codex login",
+      alreadyInMembers: st.config.members.some((m) => m.providerId === "codex-cli"),
+    },
+    {
+      providerId: "claude-code",
+      label: "Claude Code",
+      installed: Boolean(st.env.claudePath),
+      loggedIn: st.env.claudeLoggedIn,
+      detectedPath: st.env.claudePath,
+      loginCommand: "claude login",
+      alreadyInMembers: st.config.members.some((m) => m.providerId === "claude-code"),
+    },
+    {
+      providerId: "gemini-cli",
+      label: "Gemini CLI",
+      installed: Boolean(st.env.geminiPath),
+      loggedIn: st.env.geminiLoggedIn,
+      detectedPath: st.env.geminiPath,
+      loginCommand: "gemini",
+      alreadyInMembers: st.config.members.some((m) => m.providerId === "gemini-cli"),
+    },
+  ];
+
+  const localItems = discovery?.localServices ?? [];
+
+  const cliCards = cliItems
+    .map((c) => {
+      const badge = c.installed && c.loggedIn
+        ? `<span class="badge badge-ok">● ${esc(tr.ready)}</span>`
+        : c.installed
+          ? `<span class="badge badge-warn">◐ ${isEn() ? "Login needed" : "待登录"}</span>`
+          : `<span class="badge badge-err">○ ${isEn() ? "Not found" : "未安装"}</span>`;
+      const action = c.alreadyInMembers
+        ? `<span class="badge badge-info">${esc(tr.alreadyAdded)}</span>`
+        : c.installed && c.loggedIn
+          ? `<button class="btn btn-sm btn-primary" data-quick-add="${esc(c.providerId)}" ${isSaving ? "disabled" : ""}>${esc(tr.quickAddBtn)}</button>`
+          : `<button class="btn btn-sm" data-copy-cmd="${esc(c.loginCommand)}">${esc(tr.copyLoginBtn)}: ${esc(c.loginCommand)}</button>`;
+      return `
+        <div class="sub-item">
+          <div class="sub-item-top">
+            <strong>${esc(c.label)}</strong>
+            ${badge}
+          </div>
+          <div class="sub-item-actions">${action}</div>
+        </div>`;
+    })
+    .join("");
+
+  const localCards = localItems
+    .filter((l) => l.reachable)
+    .map((l) => {
+      const firstModel = l.models[0];
+      const action = l.alreadyInMembers
+        ? `<span class="badge badge-info">${esc(tr.alreadyAdded)}</span>`
+        : `<button class="btn btn-sm btn-primary" data-quick-add="${esc(l.providerId)}" data-quick-model="${esc(firstModel ?? "")}" ${isSaving ? "disabled" : ""}>${esc(tr.quickAddBtn)}</button>`;
+      return `
+        <div class="sub-item">
+          <div class="sub-item-top">
+            <strong>${esc(l.label)}</strong>
+            <span class="badge badge-ok">● ${l.models.length} ${isEn() ? "models" : "个本地模型"}</span>
+          </div>
+          <div class="sub-item-actions">
+            ${action}
+            ${firstModel ? `<span class="mono muted">${esc(firstModel)}</span>` : ""}
+          </div>
+        </div>`;
+    })
+    .join("");
+
+  const rightBtns = !isHttpMode
+    ? `<button class="btn btn-sm btn-primary" id="btn-open-vault">${esc(tr.openVaultBtn)}</button>`
+    : `<button class="btn btn-sm" data-copy-cmd="node scripts/add-subscription.mjs">${esc(tr.copyWizardBtn)}</button>`;
+
+  return `
+    <div class="sub-radar">
+      <div class="card-title-row" style="margin-bottom:4px;">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <div class="section-title" style="margin:0;">⚡ ${esc(tr.subRadarTitle)}</div>
+          <span class="badge pill-vault">🔒 ${esc(vaultLabel)}</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          ${rightBtns}
+          <button class="btn btn-sm" id="btn-scan-subs" ${isScanningSubs ? "disabled" : ""}>
+            ${esc(isScanningSubs ? tr.scanningSubs : tr.scanSubs)}
+          </button>
+        </div>
+      </div>
+      <div class="sub-radar-grid">
+        ${cliCards}
+        ${localCards}
+      </div>
+    </div>`;
+}
+
 function renderOverview(): string {
   const tr = t();
   const st = state!;
@@ -603,6 +977,7 @@ function renderOverview(): string {
 
   return `
     ${envNotice}
+    ${renderSubscriptionRadar()}
     <div class="section-title">${esc(tr.presetsTitle)}</div>
     <div class="grid-4">${presetsHtml}</div>
 
@@ -657,12 +1032,133 @@ function renderMembers(): string {
   const st = state!;
   const selectedSpec = providerById(newProviderId) ?? st.providers[0];
   const categoryLabels: Record<string, string> = {
-    cli: isEn() ? "Local CLI" : "本机 CLI",
+    cli: isEn() ? "CLI Subscription" : "CLI 会员订阅",
+    subscription: isEn() ? "Coding Plan" : "编程包月套餐",
     "cloud-cn": isEn() ? "China Cloud" : "国产云端",
     "cloud-global": isEn() ? "Global Cloud" : "国际云端",
     local: isEn() ? "Local Free" : "本机免费",
     manual: isEn() ? "Manual" : "零费用兜底",
   };
+
+  const subProviders = st.providers.filter((p) => p.category === "cli" || p.category === "subscription" || p.source === "local");
+  const cloudProviders = st.providers.filter((p) => p.source !== "local" && (p.category === "cloud-cn" || p.category === "cloud-global"));
+  const localProviders = st.providers.filter((p) => p.source !== "local" && (p.category === "local" || p.category === "manual"));
+
+  const renderChip = (p: ProviderSpec) => {
+    const cliReady =
+      (p.id === "codex-cli" && Boolean(st.env.codexPath) && st.env.codexLoggedIn) ||
+      (p.id === "claude-code" && Boolean(st.env.claudePath) && st.env.claudeLoggedIn) ||
+      (p.id === "gemini-cli" && Boolean(st.env.geminiPath) && st.env.geminiLoggedIn);
+    const badge = p.credentialEnv
+      ? secretSourceBadge(p.credentialEnv)
+      : cliReady
+        ? `<span class="badge badge-ok">CLI ✓</span>`
+        : p.badge
+          ? `<span class="badge badge-info">${esc(p.badge)}</span>`
+          : "";
+    return `
+      <button class="provider-chip ${p.id === selectedSpec.id ? "active" : ""}" data-pick-provider="${esc(p.id)}">
+        <div class="p-top">
+          <span class="p-name">${esc(isEn() ? p.labelEn : p.label)}</span>
+          ${badge}
+        </div>
+        <span class="p-sub">${esc(p.source === "local" ? (isEn() ? "Custom Relay" : "自定义中转") : (categoryLabels[p.category] ?? p.category))}${p.credentialEnv ? ` · ${esc(p.credentialEnv)}` : ""}</span>
+      </button>`;
+  };
+
+  const renderSelectedCredentialBox = () => {
+    if (!selectedSpec.credentialEnv) {
+      if (selectedSpec.loginCommand) {
+        return `
+          <div class="vault-bar">
+            <div class="vault-inline-row" style="justify-content:space-between;">
+              <span class="muted">${isEn() ? "Uses local CLI subscription login — no API key needed:" : "直接使用本机 CLI 订阅登录态，无需配置 API Key："} <code class="mono">${esc(selectedSpec.loginCommand)}</code></span>
+              <button class="btn btn-sm" data-copy-cmd="${esc(selectedSpec.loginCommand)}">${esc(tr.copyLoginBtn)}</button>
+            </div>
+          </div>`;
+      }
+      return "";
+    }
+    const envName = selectedSpec.credentialEnv;
+    const src: SecretSource = st.env.secretSources?.[envName] ?? (st.env.detectedCredentials[envName] ? "env" : "none");
+    if (isHttpMode) {
+      return `
+        <div class="vault-bar">
+          <div class="vault-inline-row" style="justify-content:space-between;">
+            <span class="muted"><strong>${esc(envName)}</strong> ${secretSourceBadge(envName)}${selectedSpec.baseUrl ? ` · <span class="mono">${esc(selectedSpec.baseUrl)}</span>` : ""}</span>
+            ${src === "vault" ? `<button class="btn btn-sm btn-danger" data-del-vault="${esc(envName)}" ${isMutatingVault ? "disabled" : ""}>${esc(tr.clearVaultBtn)}</button>` : ""}
+          </div>
+          <div class="vault-inline-row">
+            <input id="vault-key-input" class="input mono" type="password" autocomplete="off" placeholder="${esc(isEn() ? `Paste ${envName} (stored encrypted, never shown again)` : `粘贴 ${envName}（加密存入本机密钥仓，免重启立即生效）`)}" />
+            <button class="btn btn-primary btn-sm" id="btn-save-vault" data-vault-env="${esc(envName)}" ${isMutatingVault ? "disabled" : ""}>🔒 ${esc(tr.saveVaultBtn)}</button>
+          </div>
+        </div>`;
+    }
+    return `
+      <div class="vault-bar">
+        <div class="vault-inline-row" style="justify-content:space-between;">
+          <span class="muted"><strong>${esc(envName)}</strong> ${secretSourceBadge(envName)} · ${isEn() ? "For zero-env instant setup, open the local authenticated vault window:" : "不想配环境变量？一键打开本机安全录入窗口直接填 Key（免重启、绝不经过大模型）："}</span>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button class="btn btn-sm btn-primary" id="btn-open-vault-members">${esc(tr.openVaultBtn)}</button>
+            <button class="btn btn-sm" data-copy-cmd="node scripts/add-subscription.mjs">${esc(tr.copyWizardBtn)}</button>
+          </div>
+        </div>
+      </div>`;
+  };
+
+  const relayDrawerHtml = showRelayDrawer
+    ? isHttpMode
+      ? `
+        <div class="relay-drawer">
+          <div class="card-title-row" style="margin-bottom:8px;">
+            <strong>${isEn() ? "Add Custom Subscription / Coding Plan Relay" : "添加自定义订阅 / Coding Plan / 中转站（写入本机 providers.local.json + 加密密钥仓）"}</strong>
+            <button class="btn btn-sm" id="btn-close-relay">×</button>
+          </div>
+          <div class="form-grid">
+            <div class="field">
+              <label for="relay-label">${isEn() ? "Display Name" : "订阅名称"}</label>
+              <input id="relay-label" class="input" placeholder="${isEn() ? "e.g. My Coding Plan" : "例如：我的 Coding 中转"}" />
+            </div>
+            <div class="field">
+              <label for="relay-id">${isEn() ? "ID (optional)" : "唯一 ID（可留空自动生成）"}</label>
+              <input id="relay-id" class="input mono" placeholder="my-coding-plan" />
+            </div>
+            <div class="field">
+              <label for="relay-adapter">${isEn() ? "Protocol" : "接口协议"}</label>
+              <select id="relay-adapter" class="select">
+                <option value="openai-chat">OpenAI 兼容 (/chat/completions)</option>
+                <option value="anthropic-messages">Anthropic 兼容 (/v1/messages)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="relay-url">Base URL（https:// 或 127.0.0.1）</label>
+              <input id="relay-url" class="input mono" placeholder="https://api.example.com/v1" />
+            </div>
+            <div class="field">
+              <label for="relay-model">${isEn() ? "Default Model" : "默认模型名"}</label>
+              <input id="relay-model" class="input mono" placeholder="qwen3-coder-plus" />
+            </div>
+            <div class="field">
+              <label for="relay-env">${isEn() ? "Credential Env Name (*_API_KEY)" : "凭据变量名（须以 _API_KEY 结尾）"}</label>
+              <input id="relay-env" class="input mono" placeholder="MY_SUB_API_KEY" />
+            </div>
+          </div>
+          <div class="vault-inline-row" style="margin-top:10px;">
+            <input id="relay-secret" class="input mono" type="password" autocomplete="off" placeholder="${esc(isEn() ? "Optional: paste subscription key (stored in encrypted vault, never in JSON)" : "可选：直接粘贴订阅密钥（仅存加密密钥仓，绝不写进 JSON）")}" />
+            <button class="btn btn-primary" id="btn-save-relay" ${isMutatingVault ? "disabled" : ""}>${esc(tr.saveRelayBtn)}</button>
+          </div>
+        </div>`
+      : `
+        <div class="relay-drawer">
+          <div class="vault-inline-row" style="justify-content:space-between;">
+            <span class="muted">${isEn() ? "To protect against MCP endpoint tampering, custom relays are saved in the local authenticated browser window or CLI wizard." : "为防止 MCP 工具篡改服务地址，自定义订阅中转请通过本机安全录入窗口或终端向导添加："}</span>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button class="btn btn-sm btn-primary" id="btn-open-vault-relay">${esc(tr.openVaultBtn)}</button>
+              <button class="btn btn-sm" data-copy-cmd="node scripts/add-subscription.mjs">${esc(tr.copyWizardBtn)}</button>
+            </div>
+          </div>
+        </div>`
+    : "";
 
   const memberCards = draftConfig.members
     .map((m, idx) => {
@@ -694,7 +1190,7 @@ function renderMembers(): string {
             <span class="badge badge-info mono">${esc(m.id)}</span>
             <span class="muted">${esc(spec ? (isEn() ? spec.labelEn : spec.label) : m.providerId)}</span>
             ${probe ? statusBadge(probe.status) : ""}
-            ${probe?.credentialEnv ? `<span class="badge ${probe.credentialSet ? "badge-ok" : "badge-warn"} mono">${esc(probe.credentialEnv)}: ${probe.credentialSet ? "✓" : "未设"}</span>` : ""}
+            ${probe?.credentialEnv ? secretSourceBadge(probe.credentialEnv) : ""}
           </div>
           <div style="display:flex;align-items:center;gap:8px;">
             <label style="display:flex;align-items:center;gap:4px;font-size:12px;cursor:pointer;">
@@ -734,19 +1230,27 @@ function renderMembers(): string {
     <div class="info-banner">${esc(tr.keysSafety)}</div>
 
     <div class="card" style="margin-bottom:14px;">
-      <div class="section-title">${esc(tr.addMemberTitle)}</div>
-      <div class="provider-grid">
-        ${st.providers
-          .map(
-            (p) => `
-          <button class="provider-chip ${p.id === selectedSpec.id ? "active" : ""}" data-pick-provider="${esc(p.id)}">
-            <span class="p-name">${esc(isEn() ? p.labelEn : p.label)}</span>
-            <span class="p-sub">${esc(categoryLabels[p.category] ?? p.category)}${p.credentialEnv ? ` · ${esc(p.credentialEnv)}` : ""}</span>
-          </button>`,
-          )
-          .join("")}
+      <div class="card-title-row" style="margin-bottom:6px;">
+        <div class="section-title" style="margin:0;">${esc(tr.addMemberTitle)}</div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          ${selectedSpec.source === "local" && isHttpMode ? `<button class="btn btn-sm btn-danger" data-del-relay="${esc(selectedSpec.id)}" ${isMutatingVault ? "disabled" : ""}>${isEn() ? "Delete Custom Relay" : "删除该自定义中转"}</button>` : ""}
+          <button class="btn btn-sm" id="btn-toggle-relay">${esc(tr.addRelayTitle)}</button>
+        </div>
       </div>
-      <div class="form-grid">
+
+      <div class="group-heading">⭐ ${esc(tr.groupSubs)}</div>
+      <div class="provider-grid">${subProviders.map(renderChip).join("")}</div>
+
+      <div class="group-heading">☁️ ${esc(tr.groupCloud)}</div>
+      <div class="provider-grid">${cloudProviders.map(renderChip).join("")}</div>
+
+      <div class="group-heading">💻 ${esc(tr.groupLocal)}</div>
+      <div class="provider-grid">${localProviders.map(renderChip).join("")}</div>
+
+      ${renderSelectedCredentialBox()}
+      ${relayDrawerHtml}
+
+      <div class="form-grid" style="margin-top:12px;">
         <div class="field">
           <label for="new-m-name">${esc(tr.memberNameLabel)}</label>
           <input id="new-m-name" class="input" value="${esc(newMemberName)}" />
@@ -1015,10 +1519,21 @@ export ${esc(envName)}="your-api-key"
     <div class="card">
       <div class="section-title">${esc(tr.guideTitle)}</div>
       <div class="step-item">
+        <div class="step-num done">1</div>
+        <div style="flex:1;">
+          <strong>最推荐：一键订阅接入向导（免配环境变量、免重启立即生效）</strong>
+          <div class="muted">支持 ChatGPT/Codex、Claude、Gemini CLI 订阅扫描，以及智谱 / 阿里云百炼 / 火山方舟 / Kimi Coding Plan 与自定义订阅中转安全加密保存。</div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;">
+            ${!isHttpMode ? `<button class="btn btn-sm btn-primary" id="btn-open-vault-guide">${esc(tr.openVaultBtn)}</button>` : ""}
+            <button class="btn btn-sm" data-copy-cmd="node scripts/add-subscription.mjs">${esc(tr.copyWizardBtn)}: node scripts/add-subscription.mjs</button>
+          </div>
+        </div>
+      </div>
+      <div class="step-item">
         <div class="step-num done">✓</div>
         <div>
-          <strong>1. 插件运行环境就绪（${esc(st.env.platform)} · Node ${esc(st.env.nodeVersion)}）</strong>
-          <div class="muted">本插件内置 15 个海内外厂商与本地模型预设，可自由在「AI 成员池」里增删组合。</div>
+          <strong>2. 运行环境与密钥仓就绪（${esc(st.env.platform)} · Node ${esc(st.env.nodeVersion)} · ${esc(st.env.vaultBackend)}）</strong>
+          <div class="muted">本插件内置 20 个海内外订阅套餐、CLI 订阅与云端/本地模型预设，可自由在「AI 成员池」里增删组合。</div>
         </div>
       </div>
       ${credBlocks}
@@ -1218,14 +1733,73 @@ function bindEvents() {
     copySessionBtn.onclick = async () => {
       const sid = copySessionBtn.dataset.session;
       if (!sid) return;
-      try {
-        await navigator.clipboard.writeText(sid);
-        showToast(t().copiedToast);
-      } catch {
-        showToast(sid);
-      }
+      await copyText(sid);
     };
   }
+
+  // v3.1 Subscription Radar, Secure Vault & Custom Relay bindings
+  const scanBtn = document.getElementById("btn-scan-subs");
+  if (scanBtn) scanBtn.onclick = () => void handleDiscoverSubscriptions(false);
+
+  for (const id of ["btn-open-vault", "btn-open-vault-members", "btn-open-vault-relay", "btn-open-vault-guide"]) {
+    const el = document.getElementById(id);
+    if (el) el.onclick = () => void handleOpenVaultPanel();
+  }
+
+  document.querySelectorAll<HTMLButtonElement>("[data-copy-cmd]").forEach((btn) => {
+    btn.onclick = () => {
+      const cmd = btn.dataset.copyCmd;
+      if (cmd) void copyText(cmd);
+    };
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-quick-add]").forEach((btn) => {
+    btn.onclick = () => {
+      const pid = btn.dataset.quickAdd;
+      const model = btn.dataset.quickModel || undefined;
+      if (pid) void quickAddDiscoveredProvider(pid, model);
+    };
+  });
+
+  const saveVaultBtn = document.getElementById("btn-save-vault");
+  if (saveVaultBtn) {
+    saveVaultBtn.onclick = () => {
+      const envName = saveVaultBtn.dataset.vaultEnv;
+      const inputEl = document.getElementById("vault-key-input") as HTMLInputElement | null;
+      if (envName) void handleSaveVaultSecret(envName, inputEl);
+    };
+  }
+
+  document.querySelectorAll<HTMLButtonElement>("[data-del-vault]").forEach((btn) => {
+    btn.onclick = () => {
+      const envName = btn.dataset.delVault;
+      if (envName) void handleDeleteVaultSecret(envName);
+    };
+  });
+
+  const toggleRelayBtn = document.getElementById("btn-toggle-relay");
+  if (toggleRelayBtn) {
+    toggleRelayBtn.onclick = () => {
+      showRelayDrawer = !showRelayDrawer;
+      render();
+    };
+  }
+  const closeRelayBtn = document.getElementById("btn-close-relay");
+  if (closeRelayBtn) {
+    closeRelayBtn.onclick = () => {
+      showRelayDrawer = false;
+      render();
+    };
+  }
+  const saveRelayBtn = document.getElementById("btn-save-relay");
+  if (saveRelayBtn) saveRelayBtn.onclick = () => void handleSaveCustomRelay();
+
+  document.querySelectorAll<HTMLButtonElement>("[data-del-relay]").forEach((btn) => {
+    btn.onclick = () => {
+      const rid = btn.dataset.delRelay;
+      if (rid) void handleDeleteCustomRelay(rid);
+    };
+  });
 }
 
 function render() {
@@ -1353,6 +1927,7 @@ async function bootstrap() {
     }
     canSendMessage = false;
     await fetchState();
+    void handleDiscoverSubscriptions(true);
     return;
   }
   await app.connect();
@@ -1360,6 +1935,7 @@ async function bootstrap() {
   canSendMessage = Boolean(app.getHostCapabilities()?.message);
   if (!state) await fetchState();
   else render();
+  void handleDiscoverSubscriptions(true);
 }
 
 void bootstrap();

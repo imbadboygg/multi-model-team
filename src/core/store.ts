@@ -37,7 +37,7 @@ function sanitizeRecord(item: unknown): RunRecord | null {
   };
   if (r.roleId === "advisor" || r.roleId === "worker" || r.roleId === "reviewer") record.roleId = r.roleId;
   if (typeof r.memberId === "string") record.memberId = r.memberId;
-  if (r.adapter === "codex-cli" || r.adapter === "claude-cli" || r.adapter === "openai-chat" ||
+  if (r.adapter === "codex-cli" || r.adapter === "claude-cli" || r.adapter === "gemini-cli" || r.adapter === "openai-chat" ||
       r.adapter === "anthropic-messages" || r.adapter === "clipboard") record.adapter = r.adapter;
   if (r.capabilityMode === "read-only" || r.capabilityMode === "workspace-write" ||
       r.capabilityMode === "suggest" || r.capabilityMode === "clipboard") record.capabilityMode = r.capabilityMode;

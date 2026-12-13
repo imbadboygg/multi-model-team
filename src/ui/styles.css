@@ -410,3 +410,96 @@ html, body {
 }
 
 .muted { color: var(--fg-3); font-size: 12px; }
+
+/* v3.1 Subscription Discovery, Categorized Picker & Secure Vault */
+.sub-radar {
+  background: linear-gradient(135deg, var(--bg-2) 0%, var(--bg-3) 100%);
+  border: 1px solid var(--bd-1);
+  border-radius: var(--radius);
+  padding: 14px 16px;
+  margin-bottom: 14px;
+}
+
+.sub-radar-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(215px, 1fr));
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.sub-item {
+  background: var(--bg-1);
+  border: 1px solid var(--bd-2);
+  border-radius: var(--radius-sm);
+  padding: 9px 11px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 7px;
+}
+
+.sub-item-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.sub-item-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.group-heading {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--fg-2);
+  margin: 12px 0 7px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.group-heading:first-of-type { margin-top: 4px; }
+
+.provider-chip .p-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+}
+
+.vault-bar {
+  margin-top: 10px;
+  padding: 11px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-1);
+  border: 1px solid var(--bd-1);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.vault-inline-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.vault-inline-row .input {
+  flex: 1 1 240px;
+  min-width: 180px;
+}
+
+.relay-drawer {
+  margin-top: 12px;
+  padding: 13px 14px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-1);
+  border: 1px dashed var(--bd-1);
+}
+
+.pill-vault { background: rgba(129, 140, 248, 0.16); color: #6366f1; }
+[data-theme="dark"] .pill-vault { color: #a5b4fc; }

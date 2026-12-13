@@ -9,13 +9,14 @@ import { probeSingleMember, runHealthCheck } from "../core/health.js";
 import { withFileLock } from "../core/lock.js";
 import { loadProviderCatalog, TEAM_PRESETS } from "../core/providers/catalog.js";
 import { runAdvisor, runReviewer, runWorker } from "../core/providers/engine.js";
-import { redactSecrets } from "../core/security.js";
+import { redactSecrets, redactStructured } from "../core/security.js";
+import { getVaultBackendInfo } from "../core/secrets.js";
 import { clearHistory, getRunDetail, listRuns } from "../core/store.js";
 
 export const name = "dsh-multi-model-team";
 export const API_PREFIX = "/dsh-multi-model/api";
 const MAX_BODY_BYTES = 128 * 1024;
-const VALID_PRESETS = new Set<TeamPresetId>(["codex-deepseek", "cn-cloud", "global-flagship", "local-free"]);
+const VALID_PRESETS = new Set(TEAM_PRESETS.map(p => p.id));
 
 /** DeepSeek Harness 专属默认阵容：DSH (DeepSeek) 任宿主总管，军师默认 Gemini/千问，执行与审查默认 GPT Codex */
 export const DEFAULT_DSH_CONFIG: PluginConfig = {
@@ -181,7 +182,7 @@ function packRunResult(res: { record: { status: string; roleId?: string; memberI
   if (res.record.capabilityMode) out.capabilityMode = res.record.capabilityMode;
   if (res.record.sessionId) out.sessionId = res.record.sessionId;
   if (res.record.verdict) out.verdict = res.record.verdict;
-  return out;
+  return redactStructured(out);
 }
 
 export function buildDshTools(dataDir: string): DshToolDef[] {
@@ -368,7 +369,7 @@ function isLoopbackHost(req: IncomingMessage): boolean {
 }
 
 function sendJson(res: ServerResponse, status: number, payload: unknown) {
-  const body = JSON.stringify(payload);
+  const body = JSON.stringify(redactStructured(payload));
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
@@ -442,6 +443,7 @@ export function createDshApiHandler(
     const method = (req.method || "GET").toUpperCase();
 
     try {
+      getVaultBackendInfo(dataDir);
       if (pathname === `${API_PREFIX}/state`) {
         if (method !== "GET") { sendJson(res, 405, { ok: false, error: "仅支持 GET" }); return; }
         sendJson(res, 200, { ok: true, state: getDshDashboardState(dataDir, lastHealthCheck) });

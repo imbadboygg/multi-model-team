@@ -33,7 +33,7 @@ export const SERVER_NAME = "multi-model-team";
 export const SKILL_NAME = "multi-model-orchestrator";
 export const RULE_BEGIN_PREFIX = "<!-- m3t:codex-rules:begin";
 export const RULE_END = "<!-- m3t:codex-rules:end -->";
-const PLUGIN_VERSION = "3.0.0";
+const PLUGIN_VERSION = "3.1.0";
 
 /** 需要透传给 Codex MCP 子进程的本机环境变量名（仅列变量名，绝不写密钥原值！） */
 export const FORWARDED_ENV_VARS = [
@@ -49,6 +49,13 @@ export const FORWARDED_ENV_VARS = [
   "ANTHROPIC_API_KEY",
   "OPENROUTER_API_KEY",
   "GEMINI_API_KEY",
+  "GEMINI_BIN",
+  "M3T_GEMINI_PATH",
+  "ANTHROPIC_AUTH_TOKEN",
+  "ZHIPU_CODING_API_KEY",
+  "DASHSCOPE_CODING_API_KEY",
+  "ARK_CODING_API_KEY",
+  "MOONSHOT_CODING_API_KEY",
 ];
 
 function sha256(text) {

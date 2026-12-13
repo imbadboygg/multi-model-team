@@ -14,7 +14,7 @@ import {
   upsertTomlMcpSection,
   // @ts-expect-error ESM script without .d.ts
 } from "../scripts/install-codex.mjs";
-import { fixture } from "./helpers.js";
+import { fixture, supportRestrictedPipes } from "./helpers.js";
 
 const REPO_ROOT = resolve(import.meta.dirname, "..");
 
@@ -91,6 +91,7 @@ describe("Codex 安装器（TOML 词法补丁、AGENTS 标记块与端到端安�
 
   it("B1 回归：端到端安装、dry-run 零删除、保护用户自建文件、doctor 冒烟与安全卸载", async (t) => {
     const rootDir = fixture(t);
+    supportRestrictedPipes(t, rootDir);
     const codexHome = join(rootDir, "codex-home");
     const dataDir = join(rootDir, "shared-dir");
     mkdirSync(codexHome, { recursive: true });
@@ -142,6 +143,7 @@ describe("Codex 安装器（TOML 词法补丁、AGENTS 标记块与端到端安�
 
   it("R2 回归：防参数吞并、防清单越界/空哈希删除、拒绝 TOML 内联表破坏、重装不覆盖手改 SKILL", async (t) => {
     const rootDir = fixture(t);
+    supportRestrictedPipes(t, rootDir);
 
     // 1. 缺失参数值必须立即报错，不能吞掉 --dry-run
     assert.throws(() => parseCliArgs(["uninstall", "--data-dir", "--dry-run"]), /缺少有效的目录路径/);

@@ -8,18 +8,19 @@ import { BUILTIN_PROVIDERS, TEAM_PRESETS, buildPresetConfig, loadProviderCatalog
 import { credentialValue, redactSecrets, SENSITIVE_ENV_VARS } from "../src/core/security.js";
 import { fixture } from "./helpers.js";
 
-test("15 trusted providers, credential coverage and four self-contained team presets", t => {
+test("20 trusted providers, credential coverage and six self-contained team presets", t => {
   const dir = fixture(t);
   const catalog = loadProviderCatalog(dir);
   assert.deepEqual(catalog.map(p => p.id), [
-    "codex-cli", "claude-code", "deepseek", "qwen", "kimi", "zhipu", "doubao", "siliconflow", "openai",
+    "codex-cli", "claude-code", "gemini-cli", "zhipu-coding", "bailian-coding", "volcengine-coding", "kimi-coding",
+    "deepseek", "qwen", "kimi", "zhipu", "doubao", "siliconflow", "openai",
     "anthropic", "openrouter", "gemini-api", "ollama", "lmstudio", "clipboard",
   ]);
   for (const p of catalog) {
     assert.equal(p.source, "builtin");
     assert.ok(p.modelSuggestions.includes(p.defaultModel));
     if (p.category === "local") assert.equal(p.apiKeyRequired, false);
-    if (p.category.startsWith("cloud")) {
+    if (p.category.startsWith("cloud") || p.category === "subscription") {
       assert.ok(p.credentialEnv && SENSITIVE_ENV_VARS.includes(p.credentialEnv));
       const raw = "opaque_" + p.id + "_token_00";
       process.env[p.credentialEnv] = raw;
@@ -29,7 +30,7 @@ test("15 trusted providers, credential coverage and four self-contained team pre
   }
   catalog[0].modelSuggestions.pop();
   assert.equal(BUILTIN_PROVIDERS[0].modelSuggestions.length, 3);
-  assert.equal(TEAM_PRESETS.length, 4);
+  assert.equal(TEAM_PRESETS.length, 6);
   for (const preset of TEAM_PRESETS) {
     const config = applyTeamPreset(dir, preset.id);
     assert.deepEqual(config, buildPresetConfig(preset.id));
@@ -71,10 +72,10 @@ test("local catalog permits HTTP only on exact loopback hosts and isolates inval
   for (const raw of [entries, { providers: entries }]) {
     writeFileSync(file, JSON.stringify(raw));
     const catalog = loadProviderCatalog(dir);
-    assert.deepEqual(catalog.slice(0, 15), BUILTIN_PROVIDERS);
-    assert.deepEqual(catalog.slice(15).map(p => p.id), ["lab", "loopback0", "loopback1", "loopback2"]);
-    assert.equal(catalog[15].source, "local");
-    assert.equal(catalog[15].baseUrl, valid.baseUrl);
+    assert.deepEqual(catalog.slice(0, 20), BUILTIN_PROVIDERS);
+    assert.deepEqual(catalog.slice(20).map(p => p.id), ["lab", "loopback0", "loopback1", "loopback2"]);
+    assert.equal(catalog[20].source, "local");
+    assert.equal(catalog[20].baseUrl, valid.baseUrl);
     assert.throws(() => saveConfig(dir, { providers: entries }));
     assert.equal(readFileSync(file, "utf8"), JSON.stringify(raw));
   }

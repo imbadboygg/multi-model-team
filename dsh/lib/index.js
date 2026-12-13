@@ -1,5 +1,5 @@
-import { createRequire as __m3tDshRequire } from 'node:module';
-const require = __m3tDshRequire(import.meta.url);
+import { createRequire as __m3tDshCreateRequire } from 'node:module';
+const require = __m3tDshCreateRequire(import.meta.url);
 var __defProp = Object.defineProperty;
 var __export = (target, all) => {
   for (var name2 in all)
@@ -7,13 +7,13 @@ var __export = (target, all) => {
 };
 
 // src/dsh/index.ts
-import { existsSync as existsSync4, mkdirSync as mkdirSync3, writeFileSync as writeFileSync3 } from "node:fs";
+import { existsSync as existsSync4, mkdirSync as mkdirSync4, writeFileSync as writeFileSync5 } from "node:fs";
 import { homedir as homedir3 } from "node:os";
-import { join as join7, resolve as resolve4 } from "node:path";
+import { join as join8, resolve as resolve5 } from "node:path";
 
 // src/core/config.ts
-import { createHash, randomUUID } from "node:crypto";
-import { readFileSync as readFileSync2, renameSync, rmSync as rmSync2, writeFileSync } from "node:fs";
+import { createHash, randomUUID as randomUUID2 } from "node:crypto";
+import { readFileSync as readFileSync2, renameSync as renameSync2, rmSync as rmSync3, writeFileSync as writeFileSync2 } from "node:fs";
 import { join as join2, resolve as resolve2 } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
@@ -4189,12 +4189,35 @@ var SENSITIVE_ENV_VARS = [
   "SILICONFLOW_API_KEY",
   "OPENROUTER_API_KEY",
   "GEMINI_API_KEY",
+  "ZHIPU_CODING_API_KEY",
+  "DASHSCOPE_CODING_API_KEY",
+  "ARK_CODING_API_KEY",
+  "MOONSHOT_CODING_API_KEY",
   "AWS_SECRET_ACCESS_KEY",
   "AWS_SESSION_TOKEN"
 ];
 var SENSITIVE_KEY_ASSIGN = /(\\{0,4}["']?\b(?:[A-Z0-9]+[_-])*(?:api[_-]?key|auth[_-]?token|access[_-]?token|refresh[_-]?token|secret[_-]?access[_-]?key|session[_-]?token|token|password|passwd|secret)\b\\{0,4}["']?[ \t]*[:=][ \t]*)/gi;
-function escapeRegExp(value) {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+var SECRET_NAME = /^(?!AWS_)[A-Z][A-Z0-9_]*_(?:API_KEY|API_TOKEN|AUTH_TOKEN)$/;
+var runtimeSecrets = /* @__PURE__ */ new Set();
+function variants(value) {
+  const values = [value, JSON.stringify(value).slice(1, -1)];
+  try {
+    values.push(encodeURIComponent(value));
+  } catch {
+  }
+  return values;
+}
+function registerRuntimeSecret(value) {
+  if (value.length < 6 || runtimeSecrets.has(value)) return;
+  for (const variant of variants(value)) runtimeSecrets.add(variant);
+}
+function redactStructured(value, scrub = (s) => redactSecrets(s)) {
+  if (typeof value === "string") return scrub(value);
+  if (Array.isArray(value)) return value.map((v) => redactStructured(v, scrub));
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [scrub(k), redactStructured(v, scrub)]));
+  }
+  return value;
 }
 function redactSensitiveAssignments(text) {
   SENSITIVE_KEY_ASSIGN.lastIndex = 0;
@@ -4256,15 +4279,18 @@ function safeSetting(value, extraKeys = []) {
   });
 }
 function redactSecrets(text, extraKeys = []) {
-  let out = text.replace(/-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----[\s\S]*?(?:-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----|$)/gi, MASK).replace(/\b(?:Bearer|Basic)[ \t]+[^\s,;"'<>\\]+/gi, MASK).replace(/(\b[a-z][a-z0-9+.-]*:\/\/)([^:@/\s\\]*:[^@/\s\\]+)@/gi, "$1" + MASK + "@").replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, MASK);
-  out = redactSensitiveAssignments(out);
-  out = out.replace(/\b(?:sk-(?:proj-|ant-)?|gh[pousr]_|github_pat_|xox[baprs]-)[a-z0-9_.-]+/gi, MASK);
+  let out = text;
+  const secrets = new Set(runtimeSecrets);
   for (const key of [...SENSITIVE_ENV_VARS, ...extraKeys]) {
     const val = credentialValue(key);
-    if (val && val.length >= 6 && out.includes(val)) {
-      out = out.replace(new RegExp(escapeRegExp(val), "g"), MASK);
-    }
+    if (val && val.length >= 6) for (const variant of variants(val)) secrets.add(variant);
   }
+  for (const value of [...secrets].sort((a, b) => b.length - a.length)) {
+    if (out.includes(value)) out = out.replaceAll(value, MASK);
+  }
+  out = out.replace(/-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----[\s\S]*?(?:-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----|$)/gi, MASK).replace(/\b(?:Bearer|Basic)[ \t]+[^\s,;"'<>\\]+/gi, MASK).replace(/(\b[a-z][a-z0-9+.-]*:\/\/)([^:@/\s\\]*:[^@/\s\\]+)@/gi, "$1" + MASK + "@").replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, MASK);
+  out = redactSensitiveAssignments(out);
+  out = out.replace(/\b(?:sk-(?:proj-|ant-)?|gh[pousr]_|github_pat_|xox[baprs]-)[a-z0-9_.-]+/gi, MASK);
   return out;
 }
 function assertSafeDir(dirPath) {
@@ -4277,6 +4303,42 @@ function assertSafeDir(dirPath) {
 // src/core/providers/catalog.ts
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+
+// src/core/private-files.ts
+import { randomUUID } from "node:crypto";
+import { lstatSync, mkdirSync as mkdirSync2, renameSync, rmSync as rmSync2, writeFileSync } from "node:fs";
+import { dirname as dirname2 } from "node:path";
+function checkedPath(path, kind = "file", privateMode = false) {
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  if (!stat) return;
+  if (stat.isSymbolicLink() || !(kind === "file" ? stat.isFile() : stat.isDirectory())) {
+    throw new Error("Unsafe file type or symlink");
+  }
+  if (privateMode && process.platform !== "win32" && (stat.mode & 63) !== 0) {
+    throw new Error("Insecure permissions on private file or directory");
+  }
+  return stat;
+}
+function ensurePrivateDirectory(path) {
+  if (!checkedPath(path, "directory", true)) {
+    mkdirSync2(path, { recursive: true, mode: 448 });
+    checkedPath(path, "directory", true);
+  }
+}
+function writePrivateAtomic(file, content) {
+  checkedPath(dirname2(file), "directory");
+  checkedPath(file);
+  const tmp = file + "." + randomUUID() + ".tmp";
+  writeFileSync(tmp, content, { flag: "wx", mode: 384 });
+  try {
+    checkedPath(file);
+    renameSync(tmp, file);
+  } finally {
+    rmSync2(tmp, { force: true });
+  }
+}
+
+// src/core/providers/catalog.ts
 function api(id, label2, labelEn, category, baseUrl, credentialEnv, defaultModel, modelSuggestions) {
   return {
     id,
@@ -4285,6 +4347,7 @@ function api(id, label2, labelEn, category, baseUrl, credentialEnv, defaultModel
     category,
     source: "builtin",
     adapter: "openai-chat",
+    billingKind: category === "subscription" ? "subscription" : category === "local" ? "free" : "api",
     baseUrl,
     ...credentialEnv ? { credentialEnv } : { apiKeyRequired: false },
     defaultModel,
@@ -4299,6 +4362,9 @@ var BUILTIN_PROVIDERS = [
     labelEn: "Codex CLI",
     category: "cli",
     source: "builtin",
+    billingKind: "subscription",
+    loginCommand: "codex login",
+    badge: "ChatGPT \u8BA2\u9605",
     adapter: "codex-cli",
     supportsEffort: true,
     capabilities: ["chat", "read-dir", "write-sandbox", "review"],
@@ -4311,10 +4377,78 @@ var BUILTIN_PROVIDERS = [
     labelEn: "Claude Code",
     category: "cli",
     source: "builtin",
+    billingKind: "subscription",
+    loginCommand: "claude login",
+    badge: "Claude \u8BA2\u9605",
     adapter: "claude-cli",
     capabilities: ["chat", "read-dir"],
-    defaultModel: "deepseek-v4.1-flash",
-    modelSuggestions: ["deepseek-v4.1-flash", "claude-sonnet-4-5", "claude-opus-4-1"]
+    defaultModel: "claude-sonnet-4-5",
+    modelSuggestions: ["claude-sonnet-4-5", "claude-opus-4-1", "deepseek-v4.1-flash"]
+  },
+  {
+    id: "gemini-cli",
+    label: "Gemini CLI",
+    labelEn: "Gemini CLI",
+    category: "cli",
+    source: "builtin",
+    billingKind: "subscription",
+    loginCommand: "gemini",
+    adapter: "gemini-cli",
+    capabilities: ["chat", "read-dir"],
+    defaultModel: "gemini-2.5-pro",
+    modelSuggestions: ["gemini-2.5-pro", "gemini-2.5-flash"]
+  },
+  {
+    ...api(
+      "zhipu-coding",
+      "\u667A\u8C31 GLM Coding Plan",
+      "Zhipu GLM Coding Plan",
+      "subscription",
+      "https://open.bigmodel.cn/api/coding/paas/v4",
+      "ZHIPU_CODING_API_KEY",
+      "glm-4.7",
+      ["glm-4.7", "glm-4.6", "glm-4.5"]
+    ),
+    docsUrl: "https://docs.bigmodel.cn/cn/coding-plan/overview"
+  },
+  {
+    ...api(
+      "bailian-coding",
+      "\u963F\u91CC\u4E91\u767E\u70BC Coding Plan",
+      "Alibaba Bailian Coding Plan",
+      "subscription",
+      "https://coding.dashscope.aliyuncs.com/v1",
+      "DASHSCOPE_CODING_API_KEY",
+      "qwen3-coder-plus",
+      ["qwen3-coder-plus", "qwen3.5-plus", "kimi-k2.5", "glm-4.7"]
+    ),
+    docsUrl: "https://help.aliyun.com/zh/model-studio/coding-plan"
+  },
+  {
+    ...api(
+      "volcengine-coding",
+      "\u706B\u5C71\u65B9\u821F Coding Plan",
+      "Volcengine Ark Coding Plan",
+      "subscription",
+      "https://ark.cn-beijing.volces.com/api/coding/v3",
+      "ARK_CODING_API_KEY",
+      "doubao-seed-code-preview",
+      ["doubao-seed-code-preview", "deepseek-v3.2", "kimi-k2.5"]
+    ),
+    docsUrl: "https://www.volcengine.com/docs/82379"
+  },
+  {
+    ...api(
+      "kimi-coding",
+      "Kimi Code \u4F1A\u5458\u8BA2\u9605",
+      "Kimi Code Plan",
+      "subscription",
+      "https://api.kimi.com/coding/v1",
+      "MOONSHOT_CODING_API_KEY",
+      "kimi-for-coding",
+      ["kimi-for-coding", "kimi-k2.5"]
+    ),
+    docsUrl: "https://www.kimi.com/coding"
   },
   api(
     "deepseek",
@@ -4460,14 +4594,15 @@ function validEndpoint(value) {
 }
 var modelSchema = external_exports.string().trim().max(256).regex(/^[\w][\w.:/@+-]*$/).refine((value) => safeSetting(value));
 var label = external_exports.string().trim().min(1).max(128).refine((value) => safeSetting(value));
+var localId = external_exports.string().regex(/^[\w-]{1,48}$/).refine((value) => safeSetting(value));
 var localProvider = external_exports.object({
-  id: external_exports.string().regex(/^[\w-]{1,48}$/).refine((value) => safeSetting(value)),
+  id: localId,
   label: label.optional(),
   labelEn: label.optional(),
-  category: external_exports.enum(["local", "cloud-cn", "cloud-global"]).optional(),
+  category: external_exports.enum(["local", "cloud-cn", "cloud-global", "subscription"]).optional(),
   adapter: external_exports.enum(["openai-chat", "anthropic-messages"]),
   baseUrl: external_exports.string().max(2048).refine(validEndpoint),
-  credentialEnv: external_exports.string().max(128).regex(/^(?!AWS_)[A-Z][A-Z0-9_]*_(?:API_KEY|API_TOKEN|AUTH_TOKEN)$/).optional(),
+  credentialEnv: external_exports.string().max(128).regex(SECRET_NAME).optional(),
   apiKeyRequired: external_exports.boolean().optional(),
   defaultModel: modelSchema,
   modelSuggestions: external_exports.array(modelSchema).optional(),
@@ -4477,6 +4612,7 @@ var localProvider = external_exports.object({
 }).strict().refine((p) => p.apiKeyRequired === false || !!p.credentialEnv);
 function loadProviderCatalog(dataDir) {
   const providers = structuredClone(BUILTIN_PROVIDERS);
+  checkedPath(join(dataDir, "providers.local.json"));
   let raw;
   try {
     raw = JSON.parse(readFileSync(join(dataDir, "providers.local.json"), "utf8").replace(/^\uFEFF/, ""));
@@ -4497,6 +4633,7 @@ function loadProviderCatalog(dataDir) {
       ...p,
       source: "local",
       category: p.category ?? "local",
+      ...p.category === "subscription" && { billingKind: "subscription" },
       label: p.label ?? p.id,
       labelEn: p.labelEn ?? p.label ?? p.id,
       modelSuggestions: p.modelSuggestions ?? [p.defaultModel],
@@ -4506,6 +4643,20 @@ function loadProviderCatalog(dataDir) {
   return providers;
 }
 var TEAM_PRESETS = [
+  {
+    id: "subscription-cli",
+    title: "CLI \u8BA2\u9605",
+    titleEn: "CLI subscriptions",
+    description: "Gemini \u89C4\u5212\uFF0CCodex \u6267\u884C\uFF0CClaude \u5BA1\u67E5\u3002",
+    descriptionEn: "Gemini plans, Codex works and Claude reviews."
+  },
+  {
+    id: "cn-coding",
+    title: "\u56FD\u4EA7\u7F16\u7A0B\u5957\u9910",
+    titleEn: "Chinese Coding Plans",
+    description: "\u767E\u70BC\u89C4\u5212\uFF0C\u667A\u8C31\u7ED9\u51FA\u4EE3\u7801\u5EFA\u8BAE\uFF0COllama \u5BA1\u67E5\u3002",
+    descriptionEn: "Bailian plans, GLM suggests code and Ollama reviews."
+  },
   {
     id: "codex-deepseek",
     title: "Codex \u4E0E DeepSeek",
@@ -4535,7 +4686,10 @@ var TEAM_PRESETS = [
     descriptionEn: "Use only Ollama and LM Studio."
   }
 ];
+var presetSchema = external_exports.enum(TEAM_PRESETS.map((p) => p.id));
 var teams = {
+  "subscription-cli": ["codex-cli", "gemini-cli", "claude-code"],
+  "cn-coding": ["bailian-coding", "zhipu-coding", "ollama"],
   "cn-cloud": ["qwen", "deepseek", "kimi"],
   "global-flagship": ["gemini-api", "openai", "anthropic"],
   "local-free": ["ollama", "lmstudio"]
@@ -4550,8 +4704,8 @@ function buildPresetConfig(presetId, currentUi = DEFAULT_CONFIG.ui, currentSec =
     return { id: providerId, name: p.label, providerId, model: p.defaultModel, timeoutSec: 0, enabled: true };
   });
   const chain = (i) => [...team.slice(i), ...team.slice(0, i)];
-  config.roles.advisor.candidates = chain(0);
-  config.roles.worker.candidates = chain(presetId === "local-free" ? 0 : 1);
+  config.roles.advisor.candidates = chain(presetId === "subscription-cli" ? 1 : 0);
+  config.roles.worker.candidates = chain(presetId === "local-free" || presetId === "subscription-cli" ? 0 : 1);
   config.roles.reviewer.candidates = chain(team.length - 1);
   return config;
 }
@@ -4775,18 +4929,18 @@ function updateDisk(dataDir, expectedRevision, update) {
     }
     const config = schema.parse(update(diskConfig));
     validateLinks(config, dataDir);
-    const tmp = join2(dataDir, "config." + randomUUID() + ".tmp");
+    const tmp = join2(dataDir, "config." + randomUUID2() + ".tmp");
     try {
       const disk = { ...config, ...paths };
       if (!paths.codexPath) delete disk.codexPath;
       if (!paths.claudePath) delete disk.claudePath;
-      writeFileSync(tmp, JSON.stringify(disk, null, 2) + "\n", { flag: "wx", mode: 384 });
+      writeFileSync2(tmp, JSON.stringify(disk, null, 2) + "\n", { flag: "wx", mode: 384 });
       if (originalV1 !== void 0) {
-        writeFileSync(join2(dataDir, "config.v1.backup." + Date.now() + ".json"), originalV1, { flag: "wx", mode: 384 });
+        writeFileSync2(join2(dataDir, "config.v1.backup." + Date.now() + ".json"), originalV1, { flag: "wx", mode: 384 });
       }
-      renameSync(tmp, join2(dataDir, "config.json"));
+      renameSync2(tmp, join2(dataDir, "config.json"));
     } finally {
-      rmSync2(tmp, { force: true });
+      rmSync3(tmp, { force: true });
     }
     return effective(config).config;
   });
@@ -4826,194 +4980,23 @@ function applyTeamPreset(dataDir, presetId, expectedRevision) {
 }
 
 // src/core/envprobe.ts
-import { accessSync, constants, existsSync, readdirSync, readFileSync as readFileSync3, statSync as statSync3 } from "node:fs";
+import { accessSync, constants, existsSync as existsSync2, readdirSync, readFileSync as readFileSync5, statSync as statSync3 } from "node:fs";
 import { homedir } from "node:os";
-import { delimiter, join as join3, resolve as resolve3 } from "node:path";
-function executable(path) {
-  if (!path) return null;
-  try {
-    const file = resolve3(path);
-    if (!statSync3(file).isFile()) return null;
-    accessSync(file, constants.X_OK);
-    return file;
-  } catch {
-    return null;
-  }
-}
-function latestBin(root, name2) {
-  try {
-    const binaries = readdirSync(root).flatMap((version) => {
-      const file = executable(join3(root, version, name2));
-      if (!file) return [];
-      try {
-        return [{ file, time: statSync3(file).mtimeMs }];
-      } catch {
-        return [];
-      }
-    });
-    return binaries.sort((a, b) => b.time - a.time)[0]?.file ?? null;
-  } catch {
-    return null;
-  }
-}
-function onPath(name2) {
-  const names = process.platform === "win32" ? [name2 + ".cmd", name2 + ".exe", name2] : [name2];
-  for (const part of (process.env.PATH ?? "").split(delimiter)) {
-    const dir = part.trim().replace(/^"|"$/g, "");
-    if (!dir) continue;
-    for (const file of names) {
-      const match = executable(join3(dir, file));
-      if (match) return match;
-    }
-  }
-  return null;
-}
-function findCodexExecutable(customPath) {
-  const preferred = executable(customPath) ?? executable(process.env.M3T_CODEX_PATH) ?? executable(process.env.CODEX_BIN);
-  if (preferred) return preferred;
-  if (process.platform === "win32" && process.env.LOCALAPPDATA) {
-    const installed = latestBin(join3(process.env.LOCALAPPDATA, "OpenAI", "Codex", "bin"), "codex.exe");
-    if (installed) return installed;
-  }
-  if (process.platform === "darwin") {
-    const installed = executable("/Applications/Codex.app/Contents/Resources/codex") ?? executable("/Applications/Codex.app/Contents/MacOS/codex") ?? latestBin(join3(homedir(), "Library", "Application Support", "OpenAI", "Codex", "bin"), "codex");
-    if (installed) return installed;
-  }
-  return executable(join3(homedir(), ".codex", "bin", "codex")) ?? onPath("codex");
-}
-function findClaudeExecutable(customPath) {
-  const name2 = process.platform === "win32" ? "claude.exe" : "claude";
-  return executable(customPath) ?? executable(process.env.M3T_CLAUDE_PATH) ?? executable(process.env.CLAUDE_BIN) ?? onPath("claude") ?? executable(join3(homedir(), ".local", "bin", name2));
-}
-function readJson(...parts) {
-  try {
-    return JSON.parse(readFileSync3(join3(homedir(), ...parts), "utf8").replace(/^\uFEFF/, ""));
-  } catch {
-    return null;
-  }
-}
-var present = (v) => typeof v === "string" && !!v.trim();
-function claudeUsesDeepSeek() {
-  const env = readJson(".claude", "settings.json")?.env;
-  return present(env?.ANTHROPIC_BASE_URL) && /deepseek/i.test(env.ANTHROPIC_BASE_URL) && (present(env.ANTHROPIC_AUTH_TOKEN) || present(env.ANTHROPIC_API_KEY) || present(env.DEEPSEEK_API_KEY));
-}
-function readCodexCachedModels() {
-  const models = readJson(".codex", "models_cache.json")?.models;
-  const slugs = /* @__PURE__ */ new Set();
-  if (Array.isArray(models)) for (const model of models) {
-    const slug = modelSchema.safeParse(model?.slug);
-    if (model?.visibility === "list" && slug.success) slugs.add(slug.data);
-  }
-  return [...slugs];
-}
-function capabilityMode(adapter, role, readonly = false) {
-  if (adapter === "clipboard") return "clipboard";
-  if (role !== "worker") return "read-only";
-  if (adapter === "codex-cli") return readonly ? "read-only" : "workspace-write";
-  return "suggest";
-}
-function probeEnvironment(config, dataDir, providers = loadProviderCatalog(dataDir)) {
-  const paths = localPaths(dataDir);
-  const codexPath = findCodexExecutable(paths.codexPath);
-  const claudePath = findClaudeExecutable(paths.claudePath);
-  const codexCachedModels = readCodexCachedModels();
-  const codexLoggedIn = existsSync(join3(homedir(), ".codex", "auth.json")) || present(process.env.CODEX_API_KEY);
-  const usesDeepSeek = claudeUsesDeepSeek();
-  const detectedCredentials = Object.fromEntries(providers.flatMap((p) => p.credentialEnv ? [[p.credentialEnv, !!credentialValue(p.credentialEnv)]] : []));
-  function probe(m, p) {
-    const adapter = p?.adapter ?? "openai-chat";
-    const credentialEnv = p?.credentialEnv ?? null;
-    const credentialSet = !!credentialEnv && detectedCredentials[credentialEnv] === true;
-    const detectedPath = adapter === "codex-cli" ? codexPath : adapter === "claude-cli" ? claudePath : null;
-    const info = {
-      memberId: m.id,
-      name: m.name,
-      providerId: m.providerId,
-      adapter,
-      enabled: m.enabled,
-      detectedPath,
-      credentialEnv,
-      credentialSet,
-      capabilities: p?.capabilities ?? [],
-      availableModels: [.../* @__PURE__ */ new Set([
-        m.model,
-        ...m.apiModel ? [m.apiModel] : [],
-        ...adapter === "codex-cli" ? codexCachedModels : [],
-        ...p?.modelSuggestions ?? []
-      ])]
-    };
-    function result(status, detail, fixHint = null) {
-      return { ...info, available: status !== "missing", status, detail, fixHint };
-    }
-    if (!m.enabled) return result("missing", "\u6210\u5458\u5DF2\u505C\u7528", "\u5728\u9762\u677F\u4E2D\u542F\u7528\u6210\u5458");
-    if (!p) return result("missing", "\u627E\u4E0D\u5230\u5382\u5546", "\u68C0\u67E5 providers.local.json \u6216\u91CD\u65B0\u9009\u62E9\u5382\u5546");
-    switch (adapter) {
-      case "codex-cli":
-        if (!codexPath) return result("missing", "\u672A\u627E\u5230 Codex CLI", "\u5B89\u88C5 Codex \u6216\u8BBE\u7F6E M3T_CODEX_PATH");
-        return codexLoggedIn ? result("ready", "\u5DF2\u53D1\u73B0 Codex \u548C\u672C\u5730\u767B\u5F55\u4FE1\u606F") : result("degraded", "\u5DF2\u53D1\u73B0 Codex\uFF0C\u5C1A\u672A\u786E\u8BA4\u767B\u5F55\u72B6\u6001", "\u8FD0\u884C codex login \u5E76\u6267\u884C\u8FDE\u901A\u6027\u68C0\u6D4B");
-      case "claude-cli":
-        if (!claudePath) return result("missing", "\u672A\u627E\u5230 Claude CLI", "\u5B89\u88C5 Claude \u6216\u8BBE\u7F6E M3T_CLAUDE_PATH");
-        if (/^deepseek/i.test(m.model) && !usesDeepSeek) {
-          return result("missing", "Claude \u672A\u914D\u7F6E DeepSeek", "\u8BF7\u68C0\u67E5 Claude \u7684 DeepSeek \u5730\u5740\u548C\u51ED\u636E");
-        }
-        return result("ready", usesDeepSeek ? "Claude \u5DF2\u914D\u7F6E DeepSeek" : "\u5DF2\u53D1\u73B0 Claude CLI");
-      case "clipboard":
-        return result("degraded", "\u9700\u624B\u52A8\u8F6C\u4EA4\u63D0\u95EE\u5305");
-      default:
-        if (p.apiKeyRequired === false) return result("ready", "\u65E0\u9700\u51ED\u636E\uFF0C\u8BF7\u901A\u8FC7\u81EA\u68C0\u786E\u8BA4\u670D\u52A1\u5DF2\u542F\u52A8");
-        return credentialSet ? result("ready", "\u5DF2\u68C0\u6D4B\u5230\u51ED\u636E") : result("missing", "\u7F3A\u5C11\u51ED\u636E", "\u8BF7\u8BBE\u7F6E " + credentialEnv);
-    }
-  }
-  const members = config.members.map((m) => probe(m, providers.find((p) => p.id === m.providerId)));
-  function resolveRole(roleId) {
-    const { candidates } = config.roles[roleId];
-    const active = candidates.map((id) => members.find((m) => m.memberId === id)).find((p) => p?.available);
-    const mode = active ? capabilityMode(active.adapter, roleId) : "unavailable";
-    const degraded = mode === "suggest" || active?.status === "degraded" || active?.memberId !== candidates[0];
-    return {
-      roleId,
-      candidates: [...candidates],
-      activeMemberId: active?.memberId ?? null,
-      activeMemberName: active?.name ?? null,
-      activeProviderId: active?.providerId ?? null,
-      activeModel: config.members.find((m) => m.id === active?.memberId)?.model ?? null,
-      capabilityMode: mode,
-      status: !active ? "missing" : degraded ? "degraded" : "ready",
-      detail: mode === "suggest" ? "\u4EC5\u63D0\u4F9B\u5EFA\u8BAE\uFF0C\u65E0\u6CD5\u4FEE\u6539\u5DE5\u4F5C\u533A" : active?.detail ?? "\u6CA1\u6709\u53EF\u7528\u7684\u5019\u9009\u6210\u5458"
-    };
-  }
-  return {
-    platform: process.platform,
-    nodeVersion: process.version,
-    dataDir,
-    configPath: join3(dataDir, "config.json"),
-    localProvidersPath: join3(dataDir, "providers.local.json"),
-    codexPath,
-    claudePath,
-    codexLoggedIn,
-    claudeUsesDeepSeek: usesDeepSeek,
-    codexCachedModels,
-    members,
-    detectedCredentials,
-    roles: { advisor: resolveRole("advisor"), worker: resolveRole("worker"), reviewer: resolveRole("reviewer") }
-  };
-}
+import { delimiter, join as join6, resolve as resolve4 } from "node:path";
 
-// src/core/providers/engine.ts
-import { tmpdir as tmpdir2 } from "node:os";
-
-// src/core/providers/cli.ts
-import { existsSync as existsSync3, mkdtempSync, readFileSync as readFileSync5, rmSync as rmSync4 } from "node:fs";
-import { homedir as homedir2, tmpdir } from "node:os";
-import { join as join6 } from "node:path";
+// src/core/secrets.ts
+import { spawnSync } from "node:child_process";
+import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
+import { readFileSync as readFileSync3 } from "node:fs";
+import { join as join4, resolve as resolve3 } from "node:path";
 
 // src/core/runner.ts
 import { spawn } from "node:child_process";
-import { basename, join as join4 } from "node:path";
+import { basename, join as join3 } from "node:path";
 import { performance } from "node:perf_hooks";
 var windows = process.platform === "win32";
 function systemProgram(name2) {
-  return join4(process.env.SystemRoot || "C:\\Windows", "System32", name2);
+  return join3(process.env.SystemRoot || "C:\\Windows", "System32", name2);
 }
 function buildMinimalEnv() {
   const keys = windows ? ["SystemRoot", "COMSPEC", "WINDIR", "PATH", "TEMP", "TMP"] : ["PATH", "HOME", "LANG", "LC_ALL", "DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "TMPDIR"];
@@ -5069,7 +5052,7 @@ async function runSubprocess(opts) {
   const baseEnv = opts.minimalEnv ? buildMinimalEnv() : { ...process.env };
   const env = { ...baseEnv, ...opts.env, ...opts.minimalEnv ? {} : { PYTHONIOENCODING: "utf-8" } };
   const { command, args, windowsVerbatimArguments } = invocation(opts.command, opts.args, env);
-  return new Promise((resolve5) => {
+  return new Promise((resolve6) => {
     let stdout = "", stderr = "", timedOut = false, aborted = false;
     const start = () => spawn(command, args, {
       cwd: opts.cwd,
@@ -5084,7 +5067,7 @@ async function runSubprocess(opts) {
     try {
       child = start();
     } catch (error) {
-      resolve5({ stdout, stderr: String(error), exitCode: 1, timedOut, durationMs: Math.round(performance.now() - started) });
+      resolve6({ stdout, stderr: String(error), exitCode: 1, timedOut, durationMs: Math.round(performance.now() - started) });
       return;
     }
     const terminate = () => {
@@ -5115,7 +5098,7 @@ async function runSubprocess(opts) {
     child.once("close", (code) => {
       clearTimeout(timer);
       opts.signal?.removeEventListener("abort", onAbort);
-      resolve5({
+      resolve6({
         stdout,
         stderr,
         exitCode: timedOut ? 124 : aborted ? 130 : code ?? 1,
@@ -5129,11 +5112,138 @@ async function runSubprocess(opts) {
   });
 }
 
+// src/core/secrets.ts
+var cache = /* @__PURE__ */ new Map();
+function backend() {
+  return process.platform === "win32" && process.env.M3T_VAULT_BACKEND !== "file" ? "windows-dpapi" : "file-aes-gcm-0600";
+}
+function checkName(name2) {
+  if (typeof name2 !== "string" || !SECRET_NAME.test(name2)) throw new Error("Invalid secret name");
+}
+function validateSecret(name2, value) {
+  checkName(name2);
+  if (typeof value !== "string" || !value.trim() || /[\p{Cc}\p{Cs}]/u.test(value) || Buffer.byteLength(value) > 4096) {
+    throw new Error("Invalid secret value");
+  }
+}
+function decode(value, size) {
+  const bytes = Buffer.from(value, "base64");
+  if (!bytes.length || bytes.toString("base64") !== value || size !== void 0 && bytes.length !== size) {
+    throw new Error("Invalid vault encoding");
+  }
+  return bytes;
+}
+function dpapi(operation, input) {
+  const script = [
+    "$ErrorActionPreference = 'Stop'",
+    "Add-Type -AssemblyName System.Security",
+    "$bytes = [Convert]::FromBase64String([Console]::In.ReadToEnd())",
+    "$out = [System.Security.Cryptography.ProtectedData]::" + operation + "($bytes, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)",
+    "[Console]::Out.Write([Convert]::ToBase64String($out))"
+  ].join("; ");
+  const result = spawnSync(
+    systemProgram("WindowsPowerShell\\v1.0\\powershell.exe"),
+    ["-NoProfile", "-NonInteractive", "-Command", script],
+    {
+      input: input.toString("base64"),
+      encoding: "utf8",
+      windowsHide: true,
+      timeout: 15e3,
+      env: {
+        SystemRoot: process.env.SystemRoot,
+        USERPROFILE: process.env.USERPROFILE,
+        TEMP: process.env.TEMP,
+        TMP: process.env.TMP,
+        APPDATA: process.env.APPDATA
+      }
+    }
+  );
+  if (result.status !== 0 || result.error) throw new Error("Windows DPAPI failed");
+  return decode(result.stdout.trim(), operation === "Unprotect" ? 32 : void 0);
+}
+function fileKey(dir, create) {
+  const runtime = join4(dir, "runtime");
+  if (create) ensurePrivateDirectory(runtime);
+  else checkedPath(runtime, "directory", true);
+  const file = join4(runtime, "vault.key");
+  if (!checkedPath(file, "file", true)) {
+    if (!create) throw new Error("Missing vault key");
+    writePrivateAtomic(file, randomBytes(32));
+  }
+  const key = readFileSync3(file);
+  if (key.length !== 32) throw new Error("Invalid vault key");
+  return key;
+}
+function decrypt(dir, file) {
+  const envelope = JSON.parse(readFileSync3(file, "utf8"));
+  const { version, backend: kind, wrappedKey, iv, tag, ciphertext, updatedAt } = envelope;
+  if (version !== 1 || kind !== backend() || typeof updatedAt !== "string") throw new Error("Invalid vault");
+  const key = kind === "windows-dpapi" ? dpapi("Unprotect", decode(wrappedKey)) : fileKey(dir, false);
+  try {
+    const decipher = createDecipheriv("aes-256-gcm", key, decode(iv, 12));
+    decipher.setAAD(Buffer.from(JSON.stringify([version, kind, updatedAt])));
+    decipher.setAuthTag(decode(tag, 16));
+    const plain = Buffer.concat([decipher.update(decode(ciphertext)), decipher.final()]);
+    const values = JSON.parse(plain.toString("utf8"));
+    if (!values || typeof values !== "object" || Array.isArray(values)) throw new Error("Invalid vault");
+    for (const [name2, value] of Object.entries(values)) validateSecret(name2, value);
+    return values;
+  } finally {
+    key.fill(0);
+  }
+}
+function readVault(dataDir) {
+  const dir = resolve3(dataDir);
+  checkedPath(dir, "directory");
+  const file = join4(dir, "secrets.vault.json");
+  const stat = checkedPath(file, "file", true);
+  if (!stat) {
+    cache.delete(dir);
+    return {};
+  }
+  const stamp = [backend(), stat.mtimeMs, stat.size, stat.ino, stat.ctimeMs];
+  if (backend() === "file-aes-gcm-0600") {
+    checkedPath(join4(dir, "runtime"), "directory", true);
+    const key = checkedPath(join4(dir, "runtime", "vault.key"), "file", true);
+    if (!key) throw new Error("Missing vault key");
+    stamp.push(key.ino, key.mtimeMs, key.ctimeMs, key.size);
+  }
+  const id = stamp.join(":");
+  let entry = cache.get(dir);
+  if (entry?.stamp !== id) {
+    try {
+      entry = { stamp: id, values: decrypt(dir, file) };
+      cache.set(dir, entry);
+    } catch {
+      cache.delete(dir);
+      throw new Error("Cannot authenticate vault. Check the backend, key and file integrity.");
+    }
+  }
+  for (const value of Object.values(entry.values)) registerRuntimeSecret(value);
+  return entry.values;
+}
+function resolveSecret(dataDir, envName, env = process.env) {
+  checkName(envName);
+  return credentialValue(envName, env) ?? readVault(dataDir)[envName];
+}
+function hasSecret(dataDir, envName, env = process.env) {
+  return resolveSecret(dataDir, envName, env) !== void 0;
+}
+function getSecretSource(dataDir, envName, env = process.env) {
+  checkName(envName);
+  if (credentialValue(envName, env)) return "env";
+  return Object.hasOwn(readVault(dataDir), envName) ? "vault" : "none";
+}
+function getVaultBackendInfo(dataDir) {
+  readVault(dataDir);
+  return backend();
+}
+
 // src/core/providers/common.ts
-import { randomUUID as randomUUID2 } from "node:crypto";
+import { randomUUID as randomUUID3 } from "node:crypto";
 
 // src/core/store.ts
-import { appendFileSync, existsSync as existsSync2, lstatSync, mkdirSync as mkdirSync2, readFileSync as readFileSync4, rmSync as rmSync3, writeFileSync as writeFileSync2 } from "node:fs";
+import { appendFileSync, existsSync, lstatSync as lstatSync2, mkdirSync as mkdirSync3, readFileSync as readFileSync4, rmSync as rmSync4, writeFileSync as writeFileSync3 } from "node:fs";
 import { join as join5 } from "node:path";
 var validId = (id) => typeof id === "string" && /^[\w-]{1,128}$/.test(id);
 var VALID_KINDS = /* @__PURE__ */ new Set(["deepseek_ask", "gpt_worker", "gpt_review", "advisor", "worker", "reviewer"]);
@@ -5141,7 +5251,7 @@ var VALID_STATUSES = /* @__PURE__ */ new Set(["ok", "blocked", "error", "timeout
 var history = (dir) => join5(dir, "history.jsonl");
 var output = (dir, id) => join5(dir, "outputs", id + ".txt");
 function checkPath(path) {
-  if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) {
+  if (lstatSync2(path, { throwIfNoEntry: false })?.isSymbolicLink()) {
     throw new Error("\u5386\u53F2\u8BB0\u5F55\u8DEF\u5F84\u4E0D\u5141\u8BB8\u4F7F\u7528\u7B26\u53F7\u94FE\u63A5");
   }
 }
@@ -5166,7 +5276,7 @@ function sanitizeRecord(item) {
   };
   if (r.roleId === "advisor" || r.roleId === "worker" || r.roleId === "reviewer") record.roleId = r.roleId;
   if (typeof r.memberId === "string") record.memberId = r.memberId;
-  if (r.adapter === "codex-cli" || r.adapter === "claude-cli" || r.adapter === "openai-chat" || r.adapter === "anthropic-messages" || r.adapter === "clipboard") record.adapter = r.adapter;
+  if (r.adapter === "codex-cli" || r.adapter === "claude-cli" || r.adapter === "gemini-cli" || r.adapter === "openai-chat" || r.adapter === "anthropic-messages" || r.adapter === "clipboard") record.adapter = r.adapter;
   if (r.capabilityMode === "read-only" || r.capabilityMode === "workspace-write" || r.capabilityMode === "suggest" || r.capabilityMode === "clipboard") record.capabilityMode = r.capabilityMode;
   if (Array.isArray(r.fallbackAttempts)) record.fallbackAttempts = r.fallbackAttempts.filter((v) => typeof v === "string");
   if (typeof r.effort === "string") record.effort = r.effort;
@@ -5192,16 +5302,16 @@ function appendRun(dataDir, record, fullOutput, redact) {
     const dir = join5(dataDir, "outputs");
     checkPath(dir);
     checkPath(history(dataDir));
-    mkdirSync2(dir, { recursive: true, mode: 448 });
+    mkdirSync3(dir, { recursive: true, mode: 448 });
     const outputFile = output(dataDir, record.id);
     const baseSaved = sanitizeRecord({ ...record, outputFile });
     if (!baseSaved) throw new Error("\u65E0\u6548\u7684\u8FD0\u884C\u8BB0\u5F55");
     const saved = redact ? redactRecordFields(baseSaved) : baseSaved;
-    writeFileSync2(outputFile, redact ? redactSecrets(fullOutput) : fullOutput, { flag: "wx", mode: 384 });
+    writeFileSync3(outputFile, redact ? redactSecrets(fullOutput) : fullOutput, { flag: "wx", mode: 384 });
     try {
       appendFileSync(history(dataDir), JSON.stringify(saved) + "\n", { mode: 384 });
     } catch (error) {
-      rmSync3(outputFile, { force: true });
+      rmSync4(outputFile, { force: true });
       throw error;
     }
     return saved;
@@ -5210,7 +5320,7 @@ function appendRun(dataDir, record, fullOutput, redact) {
 function readRecords(dir) {
   const file = history(dir);
   checkPath(file);
-  if (!existsSync2(file)) return [];
+  if (!existsSync(file)) return [];
   const records = [];
   for (const line of readFileSync4(file, "utf8").split("\n")) {
     if (!line.trim()) continue;
@@ -5232,7 +5342,7 @@ function getRunDetail(dataDir, id, redact = false) {
   checkPath(join5(dataDir, "outputs"));
   const file = output(dataDir, id);
   checkPath(file);
-  const rawOutput = existsSync2(file) ? readFileSync4(file, "utf8") : "";
+  const rawOutput = existsSync(file) ? readFileSync4(file, "utf8") : "";
   const safeRecord = redact ? redactRecordFields(record) : record;
   return {
     ...safeRecord,
@@ -5242,8 +5352,8 @@ function getRunDetail(dataDir, id, redact = false) {
 function clearHistory(dataDir) {
   withFileLock(join5(dataDir, "history.lock"), () => {
     checkPath(join5(dataDir, "outputs"));
-    for (const { id } of readRecords(dataDir)) rmSync3(output(dataDir, id), { force: true });
-    rmSync3(history(dataDir), { force: true });
+    for (const { id } of readRecords(dataDir)) rmSync4(output(dataDir, id), { force: true });
+    rmSync4(history(dataDir), { force: true });
   });
 }
 
@@ -5267,7 +5377,7 @@ function finishRun(options, started, meta, result) {
   const redact = options.config.security.redactSecrets;
   const text = redact ? redactSecrets(output2) : output2;
   const record = appendRun(options.dataDir, {
-    id: randomUUID2(),
+    id: randomUUID3(),
     ts: new Date(started).toISOString(),
     durationMs: Date.now() - started,
     ...meta,
@@ -5277,8 +5387,347 @@ function finishRun(options, started, meta, result) {
   return { record, output: text };
 }
 
+// src/core/providers/http.ts
+function textContent(content) {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content.flatMap((block) => {
+    if (typeof block === "string") return [block];
+    if (block && (block.type === "text" || block.type === void 0) && typeof block.text === "string") {
+      return [block.text];
+    }
+    return [];
+  }).join("\n");
+}
+async function readLimitedJson(response, limit, signal) {
+  const reader = response.body?.getReader();
+  if (!reader) throw new Error("Missing response body");
+  const cancel = () => {
+    void reader.cancel().catch(() => {
+    });
+  };
+  signal?.addEventListener("abort", cancel, { once: true });
+  try {
+    signal?.throwIfAborted();
+    if (Number(response.headers.get("content-length")) > limit) throw new Error("Response too large");
+    let bytes = 0;
+    const chunks = [];
+    while (true) {
+      const { done, value } = await reader.read();
+      signal?.throwIfAborted();
+      if (done) break;
+      bytes += value.byteLength;
+      if (bytes > limit) throw new Error("Response too large");
+      chunks.push(value);
+    }
+    return JSON.parse(Buffer.concat(chunks, bytes).toString("utf8").replace(/^\uFEFF/, ""));
+  } finally {
+    signal?.removeEventListener("abort", cancel);
+    cancel();
+    reader.releaseLock();
+  }
+}
+async function chat(opts) {
+  const { provider: p, model, timeoutSec, system, task, signal } = opts;
+  const fail = (message, timeout2 = false) => failure(p.id, model, message, timeout2);
+  if (signal?.aborted) return fail("API \u8BF7\u6C42\u5DF2\u53D6\u6D88", true);
+  if (!p.baseUrl || !["openai-chat", "anthropic-messages"].includes(p.adapter)) return fail("\u65E0\u6548\u7684 API \u914D\u7F6E");
+  const key = p.credentialEnv ? opts.dataDir ? resolveSecret(opts.dataDir, p.credentialEnv) : credentialValue(p.credentialEnv) : void 0;
+  if (!key && p.apiKeyRequired !== false) return fail("\u8BF7\u8BBE\u7F6E " + p.credentialEnv);
+  const anthropic = p.adapter === "anthropic-messages";
+  const url = p.baseUrl.replace(/\/+$/, "") + (anthropic ? "/v1/messages" : "/chat/completions");
+  const headers = { "Content-Type": "application/json" };
+  const user = { role: "user", content: task };
+  const payload = { model };
+  if (anthropic) {
+    if (key) headers["x-api-key"] = key;
+    headers["anthropic-version"] = "2023-06-01";
+    Object.assign(payload, { system, max_tokens: 4096, messages: [user] });
+  } else {
+    if (key) headers.Authorization = "Bearer " + key;
+    payload.messages = [{ role: "system", content: system }, user];
+    if (p.supportsEffort && opts.effort) payload.reasoning_effort = mapOpenAiReasoningEffort(opts.effort);
+  }
+  const timeout = timeoutSec > 0 ? AbortSignal.timeout(Math.ceil(timeoutSec * 1e3)) : void 0;
+  const combined = signal && timeout ? AbortSignal.any([signal, timeout]) : signal ?? timeout;
+  try {
+    if (!validEndpoint(p.baseUrl)) return fail("\u65E0\u6548\u7684 API \u5730\u5740");
+    const response = await fetch(url, {
+      method: "POST",
+      signal: combined,
+      redirect: "error",
+      headers,
+      body: JSON.stringify(payload)
+    });
+    if (!response.ok) {
+      void response.body?.cancel().catch(() => {
+      });
+      return fail("API \u8BF7\u6C42\u5931\u8D25\uFF0CHTTP " + response.status);
+    }
+    const json = await readLimitedJson(response, 8 * 1024 * 1024, combined);
+    combined?.throwIfAborted();
+    const content = textContent(anthropic ? json?.content : json?.choices?.[0]?.message?.content);
+    if (!content.trim()) return fail("API \u6CA1\u6709\u8FD4\u56DE\u6709\u6548\u5185\u5BB9");
+    const output2 = redactSecrets(content, p.credentialEnv ? [p.credentialEnv] : []);
+    return { provider: p.id, model, status: "ok", exitCode: 0, output: output2 };
+  } catch {
+    if (signal?.aborted) return fail("API \u8BF7\u6C42\u5DF2\u53D6\u6D88", true);
+    return timeout?.aborted ? fail("API \u8BF7\u6C42\u8D85\u65F6", true) : fail("API \u8FDE\u63A5\u5931\u8D25\u6216\u54CD\u5E94\u683C\u5F0F\u9519\u8BEF\uFF0C\u8BF7\u68C0\u67E5\u670D\u52A1\u5730\u5740\u548C\u7F51\u7EDC");
+  }
+}
+
+// src/core/envprobe.ts
+function executable(path) {
+  if (!path) return null;
+  try {
+    const file = resolve4(path);
+    if (!statSync3(file).isFile()) return null;
+    accessSync(file, constants.X_OK);
+    return file;
+  } catch {
+    return null;
+  }
+}
+function latestBin(root, name2) {
+  try {
+    const binaries = readdirSync(root).flatMap((version) => {
+      const file = executable(join6(root, version, name2));
+      if (!file) return [];
+      try {
+        return [{ file, time: statSync3(file).mtimeMs }];
+      } catch {
+        return [];
+      }
+    });
+    return binaries.sort((a, b) => b.time - a.time)[0]?.file ?? null;
+  } catch {
+    return null;
+  }
+}
+function onPath(name2) {
+  const names = process.platform === "win32" ? [name2 + ".cmd", name2 + ".exe", name2] : [name2];
+  for (const part of (process.env.PATH ?? "").split(delimiter)) {
+    const dir = part.trim().replace(/^"|"$/g, "");
+    if (!dir) continue;
+    for (const file of names) {
+      const match = executable(join6(dir, file));
+      if (match) return match;
+    }
+  }
+  return null;
+}
+function findCodexExecutable(customPath) {
+  const preferred = executable(customPath) ?? executable(process.env.M3T_CODEX_PATH) ?? executable(process.env.CODEX_BIN);
+  if (preferred) return preferred;
+  if (process.platform === "win32" && process.env.LOCALAPPDATA) {
+    const installed = latestBin(join6(process.env.LOCALAPPDATA, "OpenAI", "Codex", "bin"), "codex.exe");
+    if (installed) return installed;
+  }
+  if (process.platform === "darwin") {
+    const installed = executable("/Applications/Codex.app/Contents/Resources/codex") ?? executable("/Applications/Codex.app/Contents/MacOS/codex") ?? latestBin(join6(homedir(), "Library", "Application Support", "OpenAI", "Codex", "bin"), "codex");
+    if (installed) return installed;
+  }
+  return executable(join6(homedir(), ".codex", "bin", "codex")) ?? onPath("codex");
+}
+function findClaudeExecutable(customPath) {
+  const name2 = process.platform === "win32" ? "claude.exe" : "claude";
+  return executable(customPath) ?? executable(process.env.M3T_CLAUDE_PATH) ?? executable(process.env.CLAUDE_BIN) ?? onPath("claude") ?? executable(join6(homedir(), ".local", "bin", name2));
+}
+function findGeminiExecutable(customPath) {
+  const bin = join6(homedir(), ".local", "bin", "gemini");
+  return executable(customPath) ?? executable(process.env.M3T_GEMINI_PATH) ?? executable(process.env.GEMINI_BIN) ?? onPath("gemini") ?? executable(bin) ?? (process.platform === "win32" ? executable(bin + ".cmd") ?? executable(bin + ".exe") : null);
+}
+function cliStatus(dataDir) {
+  const paths = localPaths(dataDir);
+  const home = homedir();
+  return {
+    codexPath: findCodexExecutable(paths.codexPath),
+    claudePath: findClaudeExecutable(paths.claudePath),
+    geminiPath: findGeminiExecutable(),
+    codexLoggedIn: existsSync2(join6(process.env.CODEX_HOME || join6(home, ".codex"), "auth.json")) || hasSecret(dataDir, "CODEX_API_KEY"),
+    claudeLoggedIn: existsSync2(join6(home, ".claude", ".credentials.json")) || existsSync2(join6(home, ".claude", "settings.json")) || hasSecret(dataDir, "ANTHROPIC_API_KEY") || hasSecret(dataDir, "ANTHROPIC_AUTH_TOKEN"),
+    geminiLoggedIn: existsSync2(join6(home, ".gemini", "oauth_creds.json")) || hasSecret(dataDir, "GEMINI_API_KEY")
+  };
+}
+function readJson(...parts) {
+  try {
+    return JSON.parse(readFileSync5(join6(homedir(), ...parts), "utf8").replace(/^\uFEFF/, ""));
+  } catch {
+    return null;
+  }
+}
+var present = (v) => typeof v === "string" && !!v.trim();
+function claudeUsesDeepSeek() {
+  const env = readJson(".claude", "settings.json")?.env;
+  return present(env?.ANTHROPIC_BASE_URL) && /deepseek/i.test(env.ANTHROPIC_BASE_URL) && (present(env.ANTHROPIC_AUTH_TOKEN) || present(env.ANTHROPIC_API_KEY) || present(env.DEEPSEEK_API_KEY));
+}
+function readCodexCachedModels() {
+  const models = readJson(".codex", "models_cache.json")?.models;
+  const slugs = /* @__PURE__ */ new Set();
+  if (Array.isArray(models)) for (const model of models) {
+    const slug = modelSchema.safeParse(model?.slug);
+    if (model?.visibility === "list" && slug.success) slugs.add(slug.data);
+  }
+  return [...slugs];
+}
+function capabilityMode(adapter, role, readonly = false) {
+  if (adapter === "clipboard") return "clipboard";
+  if (role !== "worker") return "read-only";
+  if (adapter === "codex-cli") return readonly ? "read-only" : "workspace-write";
+  return "suggest";
+}
+function probeEnvironment(config, dataDir, providers = loadProviderCatalog(dataDir)) {
+  const vaultBackend = getVaultBackendInfo(dataDir);
+  const cli = cliStatus(dataDir);
+  const { codexPath, claudePath, geminiPath, codexLoggedIn, claudeLoggedIn, geminiLoggedIn } = cli;
+  const codexCachedModels = readCodexCachedModels();
+  const usesDeepSeek = config.members.some((m) => m.providerId === "claude-code" && /^deepseek/i.test(m.model)) && claudeUsesDeepSeek();
+  const detectedCredentials = {};
+  const secretSources = {};
+  for (const { credentialEnv } of providers) {
+    if (!credentialEnv) continue;
+    secretSources[credentialEnv] = getSecretSource(dataDir, credentialEnv);
+    detectedCredentials[credentialEnv] = secretSources[credentialEnv] !== "none";
+  }
+  function probe(m, p) {
+    const adapter = p?.adapter ?? "openai-chat";
+    const credentialEnv = p?.credentialEnv ?? null;
+    const credentialSet = !!credentialEnv && detectedCredentials[credentialEnv] === true;
+    const detectedPath = adapter === "codex-cli" ? codexPath : adapter === "claude-cli" ? claudePath : adapter === "gemini-cli" ? geminiPath : null;
+    const info = {
+      memberId: m.id,
+      name: m.name,
+      providerId: m.providerId,
+      adapter,
+      enabled: m.enabled,
+      detectedPath,
+      credentialEnv,
+      credentialSet,
+      capabilities: p?.capabilities ?? [],
+      availableModels: [.../* @__PURE__ */ new Set([
+        m.model,
+        ...m.apiModel ? [m.apiModel] : [],
+        ...adapter === "codex-cli" ? codexCachedModels : [],
+        ...p?.modelSuggestions ?? []
+      ])]
+    };
+    function result(status, detail, fixHint = null) {
+      return { ...info, available: status !== "missing", status, detail, fixHint };
+    }
+    if (!m.enabled) return result("missing", "\u6210\u5458\u5DF2\u505C\u7528", "\u5728\u9762\u677F\u4E2D\u542F\u7528\u6210\u5458");
+    if (!p) return result("missing", "\u627E\u4E0D\u5230\u5382\u5546", "\u68C0\u67E5 providers.local.json \u6216\u91CD\u65B0\u9009\u62E9\u5382\u5546");
+    switch (adapter) {
+      case "codex-cli":
+        if (!codexPath) return result("missing", "\u672A\u627E\u5230 Codex CLI", "\u5B89\u88C5 Codex \u6216\u8BBE\u7F6E M3T_CODEX_PATH");
+        return codexLoggedIn ? result("ready", "\u5DF2\u53D1\u73B0 Codex \u548C\u672C\u5730\u767B\u5F55\u4FE1\u606F") : result("degraded", "\u5DF2\u53D1\u73B0 Codex\uFF0C\u5C1A\u672A\u786E\u8BA4\u767B\u5F55\u72B6\u6001", "\u8FD0\u884C codex login \u5E76\u6267\u884C\u8FDE\u901A\u6027\u68C0\u6D4B");
+      case "gemini-cli":
+        if (!geminiPath) return result("missing", "\u672A\u627E\u5230 Gemini CLI", "\u5B89\u88C5 Gemini CLI \u6216\u8BBE\u7F6E M3T_GEMINI_PATH");
+        return geminiLoggedIn ? result("ready", "\u5DF2\u53D1\u73B0 Gemini CLI \u548C\u672C\u5730\u767B\u5F55\u4FE1\u606F") : result("degraded", "\u5C1A\u672A\u786E\u8BA4 Gemini \u767B\u5F55\u72B6\u6001", "\u8FD0\u884C gemini \u767B\u5F55");
+      case "claude-cli":
+        if (!claudePath) return result("missing", "\u672A\u627E\u5230 Claude CLI", "\u5B89\u88C5 Claude \u6216\u8BBE\u7F6E M3T_CLAUDE_PATH");
+        if (/^deepseek/i.test(m.model) && !usesDeepSeek) {
+          return result("missing", "Claude \u672A\u914D\u7F6E DeepSeek", "\u8BF7\u68C0\u67E5 Claude \u7684 DeepSeek \u5730\u5740\u548C\u51ED\u636E");
+        }
+        return claudeLoggedIn ? result("ready", usesDeepSeek ? "Claude \u5DF2\u914D\u7F6E DeepSeek" : "\u5DF2\u53D1\u73B0 Claude CLI") : result("degraded", "\u5C1A\u672A\u786E\u8BA4 Claude \u767B\u5F55\u72B6\u6001", "\u8FD0\u884C claude login");
+      case "clipboard":
+        return result("degraded", "\u9700\u624B\u52A8\u8F6C\u4EA4\u63D0\u95EE\u5305");
+      default:
+        if (p.apiKeyRequired === false) return result("ready", "\u65E0\u9700\u51ED\u636E\uFF0C\u8BF7\u901A\u8FC7\u81EA\u68C0\u786E\u8BA4\u670D\u52A1\u5DF2\u542F\u52A8");
+        return credentialSet ? result("ready", "\u5DF2\u68C0\u6D4B\u5230\u51ED\u636E") : result("missing", "\u7F3A\u5C11\u51ED\u636E", "\u8BF7\u8BBE\u7F6E " + credentialEnv);
+    }
+  }
+  const members = config.members.map((m) => probe(m, providers.find((p) => p.id === m.providerId)));
+  function resolveRole(roleId) {
+    const { candidates } = config.roles[roleId];
+    const active = candidates.map((id) => members.find((m) => m.memberId === id)).find((p) => p?.available);
+    const mode = active ? capabilityMode(active.adapter, roleId) : "unavailable";
+    const degraded = mode === "suggest" || active?.status === "degraded" || active?.memberId !== candidates[0];
+    return {
+      roleId,
+      candidates: [...candidates],
+      activeMemberId: active?.memberId ?? null,
+      activeMemberName: active?.name ?? null,
+      activeProviderId: active?.providerId ?? null,
+      activeModel: config.members.find((m) => m.id === active?.memberId)?.model ?? null,
+      capabilityMode: mode,
+      status: !active ? "missing" : degraded ? "degraded" : "ready",
+      detail: mode === "suggest" ? "\u4EC5\u63D0\u4F9B\u5EFA\u8BAE\uFF0C\u65E0\u6CD5\u4FEE\u6539\u5DE5\u4F5C\u533A" : active?.detail ?? "\u6CA1\u6709\u53EF\u7528\u7684\u5019\u9009\u6210\u5458"
+    };
+  }
+  return {
+    platform: process.platform,
+    nodeVersion: process.version,
+    dataDir,
+    configPath: join6(dataDir, "config.json"),
+    localProvidersPath: join6(dataDir, "providers.local.json"),
+    ...cli,
+    secretSources,
+    vaultBackend,
+    claudeUsesDeepSeek: usesDeepSeek,
+    codexCachedModels,
+    members,
+    detectedCredentials,
+    roles: { advisor: resolveRole("advisor"), worker: resolveRole("worker"), reviewer: resolveRole("reviewer") }
+  };
+}
+
+// src/core/providers/engine.ts
+import { tmpdir as tmpdir2 } from "node:os";
+
 // src/core/providers/cli.ts
+import { existsSync as existsSync3, mkdtempSync, readFileSync as readFileSync6, rmSync as rmSync5, writeFileSync as writeFileSync4 } from "node:fs";
+import { homedir as homedir2, tmpdir } from "node:os";
+import { join as join7 } from "node:path";
 var validSession = /^[\w][\w.-]{0,127}$/;
+var childKeys = [
+  "PATH",
+  "HOME",
+  "USERPROFILE",
+  "APPDATA",
+  "LOCALAPPDATA",
+  "SystemRoot",
+  "WINDIR",
+  "COMSPEC",
+  "PATHEXT",
+  "TEMP",
+  "TMP",
+  "TMPDIR",
+  "USER",
+  "USERNAME",
+  "LANG",
+  "LC_ALL",
+  "TERM",
+  "XDG_CONFIG_HOME",
+  "XDG_RUNTIME_DIR",
+  "HTTPS_PROXY",
+  "HTTP_PROXY",
+  "NO_PROXY",
+  "https_proxy",
+  "http_proxy",
+  "no_proxy",
+  "SSL_CERT_FILE",
+  "NODE_EXTRA_CA_CERTS"
+];
+function buildChildEnv(allowedSecretKeys, extra = {}) {
+  const env = { PYTHONIOENCODING: "utf-8" };
+  for (const name2 of [...childKeys, ...allowedSecretKeys]) {
+    const value = process.env[name2];
+    if (value !== void 0) env[name2] = value;
+  }
+  for (const [name2, value] of Object.entries(extra)) {
+    if ((SENSITIVE_ENV_VARS.includes(name2.toUpperCase()) || /_(?:KEY|TOKEN|SECRET|PASSWORD)$/i.test(name2)) && !allowedSecretKeys.includes(name2)) continue;
+    env[name2] = value;
+  }
+  return env;
+}
+function cliEnv(dataDir, keys, extra = {}) {
+  const env = buildChildEnv(keys, extra);
+  if (dataDir) for (const name2 of keys) {
+    const value = resolveSecret(dataDir, name2);
+    if (value) env[name2] = value;
+  }
+  return env;
+}
 function extractCodexSessionId(jsonl) {
   for (const line of jsonl.split(/\r?\n/)) {
     let id;
@@ -5322,11 +5771,11 @@ function lastMessage(jsonl) {
 }
 function hasCodexSelfMcpConfig(env = process.env) {
   if (env.M3T_HOST?.trim().toLowerCase() !== "codex") return false;
-  const codexHome = env.CODEX_HOME?.trim() || join6(homedir2(), ".codex");
-  const configPath = join6(codexHome, "config.toml");
+  const codexHome = env.CODEX_HOME?.trim() || join7(homedir2(), ".codex");
+  const configPath = join7(codexHome, "config.toml");
   if (!existsSync3(configPath)) return false;
   try {
-    const raw = readFileSync5(configPath, "utf8");
+    const raw = readFileSync6(configPath, "utf8");
     return /^\s*\[\s*mcp_servers\s*\.\s*(?:"multi-model-team"|'multi-model-team'|multi-model-team)\s*\]/m.test(raw);
   } catch {
     return false;
@@ -5369,8 +5818,8 @@ function buildCodexArgs(call, outputFile) {
 }
 async function codex(call) {
   const { command, cwd, model, prompt, timeoutSec, signal } = call;
-  const temp = call.health ? void 0 : mkdtempSync(join6(tmpdir(), "m3t-"));
-  const outputFile = temp && join6(temp, "result.txt");
+  const temp = call.health ? void 0 : mkdtempSync(join7(tmpdir(), "m3t-"));
+  const outputFile = temp && join7(temp, "result.txt");
   try {
     const disableSelfMcp = call.disableSelfMcp ?? hasCodexSelfMcpConfig();
     const args = buildCodexArgs({ ...call, disableSelfMcp }, outputFile);
@@ -5383,7 +5832,12 @@ async function codex(call) {
       stdin: prompt,
       timeoutSec,
       signal,
-      env: { M3T_DEPTH: String(nextDepth), M3T_CHILD: "1" }
+      minimalEnv: true,
+      env: cliEnv(call.dataDir, ["CODEX_API_KEY", "OPENAI_API_KEY"], {
+        M3T_DEPTH: String(nextDepth),
+        M3T_CHILD: "1",
+        ...process.env.CODEX_HOME && { CODEX_HOME: process.env.CODEX_HOME }
+      })
     });
     const sessionId = extractCodexSessionId(result.stdout) ?? call.resumeSessionId;
     if (result.aborted) return { ...failure("codex", model, "Codex \u6267\u884C\u5DF2\u53D6\u6D88", true), sessionId };
@@ -5398,7 +5852,7 @@ async function codex(call) {
     let output2 = "";
     if (outputFile) {
       try {
-        output2 = readFileSync5(outputFile, "utf8").trim();
+        output2 = readFileSync6(outputFile, "utf8").trim();
       } catch (error) {
         if (error.code !== "ENOENT") throw error;
       }
@@ -5407,7 +5861,7 @@ async function codex(call) {
     if (!output2) return { ...failure("codex", model, "Codex \u672A\u8FD4\u56DE\u6700\u7EC8\u56DE\u6267"), sessionId };
     return { provider: "codex", model, status: "ok", exitCode: 0, output: output2, sessionId };
   } finally {
-    if (temp) rmSync4(temp, { recursive: true, force: true });
+    if (temp) rmSync5(temp, { recursive: true, force: true });
   }
 }
 function resolveClipboardCommands() {
@@ -5465,7 +5919,20 @@ async function claude(call) {
       modelSchema.parse(model)
     ];
     if (health) args.push("--effort", "low", "--no-session-persistence");
-    const result = await runSubprocess({ command, args, stdin: task, cwd, timeoutSec: remaining, signal });
+    const deepseek = /^deepseek/i.test(call.model);
+    const keys = deepseek ? ["DEEPSEEK_API_KEY"] : ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"];
+    const result = await runSubprocess({
+      command,
+      args,
+      stdin: task,
+      cwd,
+      timeoutSec: remaining,
+      signal,
+      minimalEnv: true,
+      env: cliEnv(call.dataDir, keys, {
+        ...process.env.CLAUDE_CONFIG_DIR && { CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR }
+      })
+    });
     if (result.aborted || result.timedOut) {
       return failure("claude-code", model, result.aborted ? "Claude \u8BF7\u6C42\u5DF2\u53D6\u6D88" : "Claude \u8BF7\u6C42\u8D85\u65F6", true);
     }
@@ -5482,60 +5949,44 @@ async function claude(call) {
     };
   }
 }
-
-// src/core/providers/http.ts
-function textContent(content) {
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return "";
-  return content.flatMap((block) => {
-    if (typeof block === "string") return [block];
-    if (block && (block.type === "text" || block.type === void 0) && typeof block.text === "string") {
-      return [block.text];
-    }
-    return [];
-  }).join("\n");
-}
-async function chat(opts) {
-  const { provider: p, model, timeoutSec, system, task, signal } = opts;
-  const fail = (message, timeout2 = false) => failure(p.id, model, message, timeout2);
-  if (signal?.aborted) return fail("API \u8BF7\u6C42\u5DF2\u53D6\u6D88", true);
-  if (!p.baseUrl || !["openai-chat", "anthropic-messages"].includes(p.adapter)) return fail("\u65E0\u6548\u7684 API \u914D\u7F6E");
-  const key = p.credentialEnv ? credentialValue(p.credentialEnv) : void 0;
-  if (!key && p.apiKeyRequired !== false) return fail("\u8BF7\u8BBE\u7F6E " + p.credentialEnv);
-  const anthropic = p.adapter === "anthropic-messages";
-  const url = p.baseUrl.replace(/\/+$/, "") + (anthropic ? "/v1/messages" : "/chat/completions");
-  const headers = { "Content-Type": "application/json" };
-  const user = { role: "user", content: task };
-  const payload = { model };
-  if (anthropic) {
-    if (key) headers["x-api-key"] = key;
-    headers["anthropic-version"] = "2023-06-01";
-    Object.assign(payload, { system, max_tokens: 4096, messages: [user] });
-  } else {
-    if (key) headers.Authorization = "Bearer " + key;
-    payload.messages = [{ role: "system", content: system }, user];
-    if (p.supportsEffort && opts.effort) payload.reasoning_effort = mapOpenAiReasoningEffort(opts.effort);
-  }
-  const timeout = timeoutSec > 0 ? AbortSignal.timeout(Math.ceil(timeoutSec * 1e3)) : void 0;
-  const combined = signal && timeout ? AbortSignal.any([signal, timeout]) : signal ?? timeout;
+async function gemini(call) {
+  const { command, cwd, timeoutSec, signal } = call;
+  const model = modelSchema.parse(call.model);
+  const fail = (message, timedOut = false) => failure("gemini-cli", model, redactSecrets(message), timedOut);
+  if (signal?.aborted) return fail("Gemini \u8BF7\u6C42\u5DF2\u53D6\u6D88", true);
+  const temp = mkdtempSync(join7(tmpdir(), "m3t-gemini-"));
   try {
-    const response = await fetch(url, {
-      method: "POST",
-      signal: combined,
-      redirect: "error",
-      headers,
-      body: JSON.stringify(payload)
+    const settings = join7(temp, "settings.json");
+    writeFileSync4(settings, JSON.stringify({
+      tools: { core: ["read_file", "list_directory", "glob", "search_file_content"] },
+      admin: { mcp: { enabled: false }, extensions: { enabled: false }, skills: { enabled: false } },
+      hooksConfig: { enabled: false },
+      security: { disableYoloMode: true },
+      advanced: { ignoreLocalEnv: true }
+    }), { flag: "wx", mode: 384 });
+    const result = await runSubprocess({
+      command,
+      args: ["-m", model, "--output-format", "json"],
+      stdin: call.prompt,
+      cwd: cwd ?? temp,
+      timeoutSec,
+      signal,
+      minimalEnv: true,
+      env: cliEnv(call.dataDir, ["GEMINI_API_KEY"], { GEMINI_CLI_SYSTEM_SETTINGS_PATH: settings })
     });
-    if (!response.ok) return fail("API \u8BF7\u6C42\u5931\u8D25\uFF0CHTTP " + response.status);
-    const json = await response.json();
-    combined?.throwIfAborted();
-    const content = textContent(anthropic ? json?.content : json?.choices?.[0]?.message?.content);
-    if (!content.trim()) return fail("API \u6CA1\u6709\u8FD4\u56DE\u6709\u6548\u5185\u5BB9");
-    const output2 = redactSecrets(content, p.credentialEnv ? [p.credentialEnv] : []);
-    return { provider: p.id, model, status: "ok", exitCode: 0, output: output2 };
-  } catch {
-    if (signal?.aborted) return fail("API \u8BF7\u6C42\u5DF2\u53D6\u6D88", true);
-    return timeout?.aborted ? fail("API \u8BF7\u6C42\u8D85\u65F6", true) : fail("API \u8FDE\u63A5\u5931\u8D25\u6216\u54CD\u5E94\u683C\u5F0F\u9519\u8BEF\uFF0C\u8BF7\u68C0\u67E5\u670D\u52A1\u5730\u5740\u548C\u7F51\u7EDC");
+    if (result.aborted || signal?.aborted) return fail("Gemini \u8BF7\u6C42\u5DF2\u53D6\u6D88", true);
+    if (result.timedOut) return fail("Gemini \u8BF7\u6C42\u8D85\u65F6", true);
+    if (result.exitCode !== 0) return { ...fail(result.stderr.trim() || "Gemini \u6267\u884C\u5931\u8D25"), exitCode: result.exitCode };
+    let output2 = result.stdout.trim();
+    try {
+      const parsed = JSON.parse(output2);
+      output2 = typeof parsed?.response === "string" ? parsed.response.trim() : "";
+    } catch {
+    }
+    if (!output2) return fail("Gemini \u6CA1\u6709\u8FD4\u56DE\u6709\u6548\u5185\u5BB9");
+    return { provider: "gemini-cli", model, status: "ok", exitCode: 0, output: redactSecrets(output2) };
+  } finally {
+    rmSync5(temp, { recursive: true, force: true });
   }
 }
 
@@ -5606,6 +6057,7 @@ var instructions = {
 async function invokeMember(call) {
   const { member: member2, probe, provider, role, model, effort, timeoutSec, signal, cwd, worker: worker2, health, system, task } = call;
   const command = probe.detectedPath;
+  const dataDir = call.dataDir;
   const fail = (message, timeout = false) => failure(provider.id, model, message, timeout);
   if (signal?.aborted) return fail("\u4EFB\u52A1\u5DF2\u53D6\u6D88", true);
   if (!probe.available) return fail(probe.detail);
@@ -5613,6 +6065,7 @@ async function invokeMember(call) {
     case "codex-cli": {
       if (!command) return fail("\u672A\u627E\u5230 Codex CLI");
       return codex({
+        dataDir,
         command,
         cwd: cwd ?? tmpdir2(),
         prompt: worker2 ? task : [system, task].filter(Boolean).join("\n"),
@@ -5631,6 +6084,7 @@ async function invokeMember(call) {
       if (!command) return fail("\u672A\u627E\u5230 Claude CLI");
       return claude({
         command,
+        dataDir,
         model,
         apiModel: member2.apiModel,
         cwd: role === "reviewer" ? void 0 : cwd,
@@ -5639,6 +6093,17 @@ async function invokeMember(call) {
         timeoutSec,
         signal,
         health
+      });
+    case "gemini-cli":
+      if (!command) return fail("\u672A\u627E\u5230 Gemini CLI");
+      return gemini({
+        command,
+        dataDir,
+        model,
+        cwd: role === "reviewer" || health ? void 0 : cwd,
+        prompt: [system, task].filter(Boolean).join("\n"),
+        timeoutSec,
+        signal
       });
     case "clipboard": {
       if (health) return fail("\u526A\u8D34\u677F\u63A5\u529B\u65E0\u6CD5\u8FDB\u884C\u5B9E\u65F6\u8FDE\u901A\u68C0\u6D4B");
@@ -5656,7 +6121,7 @@ async function invokeMember(call) {
       return { provider: provider.id, model, status: "clipboard", exitCode: copied ? 0 : 1, output: message + "\n" + packet };
     }
     default:
-      return chat({ provider, model, system, task, timeoutSec, effort, signal });
+      return chat({ dataDir, provider, model, system, task, timeoutSec, effort, signal });
   }
 }
 async function dispatch(opts, job) {
@@ -5735,6 +6200,7 @@ async function dispatch(opts, job) {
       const remaining = timeoutSec > 0 ? timeoutSec - (Date.now() - attemptStart) / 1e3 : 0;
       try {
         result = timeoutSec > 0 && remaining <= 0 ? fail("\u4EFB\u52A1\u8D85\u65F6", true) : await invokeMember({
+          dataDir,
           member: member2,
           probe,
           provider,
@@ -5757,7 +6223,7 @@ async function dispatch(opts, job) {
       }
       if (result.status === "ok" && worker2 && adapter !== "codex-cli") {
         result.status = "suggest";
-        result.output = (adapter === "claude-cli" ? "\u3010CLI \u53EA\u8BFB\u5EFA\u8BAE\u3011" : "\u3010\u7EAF API \u53EA\u8BFB\u5EFA\u8BAE\u3011") + "\u672A\u4FEE\u6539\u5DE5\u4F5C\u533A\u6587\u4EF6\n" + result.output;
+        result.output = (adapter === "claude-cli" || adapter === "gemini-cli" ? "\u3010CLI \u53EA\u8BFB\u5EFA\u8BAE\u3011" : "\u3010\u7EAF API \u53EA\u8BFB\u5EFA\u8BAE\u3011") + "\u672A\u4FEE\u6539\u5DE5\u4F5C\u533A\u6587\u4EF6\n" + result.output;
       }
       if (result.status === "ok" && review) {
         result.verdict = parseReviewVerdict(result.output);
@@ -5849,6 +6315,7 @@ async function check(config, providers, env, memberId, signal) {
   if (!provider || !probe.available || probe.adapter === "clipboard") return item;
   try {
     const result = await invokeMember({
+      dataDir: env.dataDir,
       member: member2,
       probe,
       provider,
@@ -5886,7 +6353,7 @@ async function runHealthCheck(config, dataDir, providers = loadProviderCatalog(d
 var name = "dsh-multi-model-team";
 var API_PREFIX = "/dsh-multi-model/api";
 var MAX_BODY_BYTES = 128 * 1024;
-var VALID_PRESETS = /* @__PURE__ */ new Set(["codex-deepseek", "cn-cloud", "global-flagship", "local-free"]);
+var VALID_PRESETS = new Set(TEAM_PRESETS.map((p) => p.id));
 var DEFAULT_DSH_CONFIG = {
   version: 2,
   members: [
@@ -5955,17 +6422,17 @@ var DEFAULT_DSH_CONFIG = {
 };
 function resolveDshDataDir(customDir) {
   const custom2 = customDir?.trim() || process.env.M3T_DSH_DATA_DIR?.trim();
-  if (custom2) return resolve4(custom2);
-  const dshHome = process.env.DSH_HOME?.trim() || join7(homedir3(), ".dsh");
-  return resolve4(dshHome, "multi-model-team");
+  if (custom2) return resolve5(custom2);
+  const dshHome = process.env.DSH_HOME?.trim() || join8(homedir3(), ".dsh");
+  return resolve5(dshHome, "multi-model-team");
 }
 function ensureDshConfig(dataDir) {
-  const configPath = join7(dataDir, "config.json");
+  const configPath = join8(dataDir, "config.json");
   if (existsSync4(configPath)) return;
-  withFileLock(join7(dataDir, "config.lock"), () => {
+  withFileLock(join8(dataDir, "config.lock"), () => {
     if (existsSync4(configPath)) return;
-    mkdirSync3(dataDir, { recursive: true, mode: 448 });
-    writeFileSync3(configPath, JSON.stringify(DEFAULT_DSH_CONFIG, null, 2) + "\n", { flag: "wx", mode: 384 });
+    mkdirSync4(dataDir, { recursive: true, mode: 448 });
+    writeFileSync5(configPath, JSON.stringify(DEFAULT_DSH_CONFIG, null, 2) + "\n", { flag: "wx", mode: 384 });
   });
 }
 function getDshDashboardState(dataDir, lastHealthCheck) {
@@ -6025,7 +6492,7 @@ function packRunResult(res) {
   if (res.record.capabilityMode) out.capabilityMode = res.record.capabilityMode;
   if (res.record.sessionId) out.sessionId = res.record.sessionId;
   if (res.record.verdict) out.verdict = res.record.verdict;
-  return out;
+  return redactStructured(out);
 }
 function buildDshTools(dataDir) {
   const resolveCwd = (explicit, exec) => {
@@ -6197,7 +6664,7 @@ function isLoopbackHost(req) {
   return h === "127.0.0.1" || h === "localhost" || h === "[::1]" || h === "::1";
 }
 function sendJson(res, status, payload) {
-  const body = JSON.stringify(payload);
+  const body = JSON.stringify(redactStructured(payload));
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store"
@@ -6260,6 +6727,7 @@ function createDshApiHandler(dataDir, getConnection) {
     const pathname = url.pathname;
     const method = (req.method || "GET").toUpperCase();
     try {
+      getVaultBackendInfo(dataDir);
       if (pathname === `${API_PREFIX}/state`) {
         if (method !== "GET") {
           sendJson(res, 405, { ok: false, error: "\u4EC5\u652F\u6301 GET" });

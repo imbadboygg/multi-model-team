@@ -11,7 +11,7 @@
  */
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { spawn } from "node:child_process";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -25,15 +25,22 @@ import {
   resolveDataDir,
   saveConfig,
 } from "../core/config.js";
-import { probeEnvironment } from "../core/envprobe.js";
+import { discoverLocalSubscriptions, probeEnvironment } from "../core/envprobe.js";
 import { probeSingleMember, runHealthCheck } from "../core/health.js";
 import { withFileLockAsync } from "../core/lock.js";
-import { loadProviderCatalog, TEAM_PRESETS } from "../core/providers/catalog.js";
-import { redactSecrets } from "../core/security.js";
+import { loadProviderCatalog, presetSchema, removeLocalProvider, saveLocalProvider, TEAM_PRESETS } from "../core/providers/catalog.js";
+import { checkedPath, ensurePrivateDirectory, writePrivateAtomic } from "../core/private-files.js";
+import { redactSecrets, redactStructured, registerRuntimeSecret } from "../core/security.js";
+import { deleteSecret, getVaultBackendInfo, setSecret, validateSecret } from "../core/secrets.js";
 import { clearHistory, getRunDetail, listRuns } from "../core/store.js";
 
 const filename = fileURLToPath(import.meta.url);
 const MAX_BODY_BYTES = 512 * 1024;
+const MAX_WRITE_BYTES = 16 * 1024;
+const secretName = z.object({ envName: z.string() }).strict();
+const secretInput = secretName.extend({ value: z.string() });
+const providerId = z.object({ id: z.string() }).strict();
+class BodyTooLarge extends Error {}
 const IDLE_TIMEOUT_MS = 30 * 60 * 1000;
 const BOOTSTRAP_TOKEN_TTL_MS = 5 * 60 * 1000;
 const COOKIE_NAME = "m3t_dash_sid";
@@ -66,21 +73,6 @@ export interface StartedDashboardServer {
   close: () => Promise<void>;
 }
 
-/** 安全独占原子写入敏感运行时文件（拒绝符号链接、flag:"wx"、严格 0o600 权限） */
-function writeSecretFileAtomic(filePath: string, content: string) {
-  mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
-  if (existsSync(filePath) && lstatSync(filePath).isSymbolicLink()) {
-    throw new Error(`敏感运行时文件为符号链接，已拒绝写入：${filePath}`);
-  }
-  const tmp = `${filePath}.tmp-${process.pid}-${randomBytes(4).toString("hex")}`;
-  writeFileSync(tmp, content, { encoding: "utf8", flag: "wx", mode: 0o600 });
-  try {
-    chmodSync(tmp, 0o600);
-  } catch {
-    /* Windows ignores POSIX chmod bits */
-  }
-  renameSync(tmp, filePath);
-}
 function safeEqual(a: string, b: string): boolean {
   const ha = createHash("sha256").update(a).digest();
   const hb = createHash("sha256").update(b).digest();
@@ -98,22 +90,26 @@ function parseCookies(header: string | undefined): Record<string, string> {
   return out;
 }
 
-async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+async function readJsonBody(req: IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<Record<string, unknown>> {
+  if (Number(req.headers["content-length"]) > maxBytes) {
+    req.resume();
+    throw new BodyTooLarge("请求体过大");
+  }
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let size = 0;
     req.on("data", (chunk: Buffer) => {
       size += chunk.length;
-      if (size > MAX_BODY_BYTES) {
-        req.destroy();
-        reject(new Error("请求体过大"));
+      if (size > maxBytes) {
+        reject(new BodyTooLarge("请求体过大"));
         return;
       }
       chunks.push(chunk);
     });
     req.on("end", () => {
+      if (size > maxBytes) return;
       const text = Buffer.concat(chunks).toString("utf8").trim();
-      if (!text) {
+      if (!text && maxBytes === MAX_BODY_BYTES) {
         resolve({});
         return;
       }
@@ -170,10 +166,28 @@ function allowedHost(hostHeader: string | undefined, port: number): boolean {
   return normalized === `127.0.0.1:${port}` || normalized === `localhost:${port}`;
 }
 
-function allowedOrigin(originHeader: string | undefined, port: number): boolean {
-  if (!originHeader) return false;
-  const normalized = originHeader.trim().toLowerCase();
-  return normalized === `http://127.0.0.1:${port}` || normalized === `http://localhost:${port}`;
+function allowedOrigin(req: IncomingMessage): boolean {
+  return req.headers.origin === "http://" + req.headers.host && req.headers["x-m3t-request"] === "1";
+}
+
+// Shared by the authenticated broker and the terminal wizard. The secret is
+// separated before the strict local-provider schema or its writer sees it.
+export function saveSubscriptionRelay(dataDir: string, body: Record<string, unknown>) {
+  const { secretValue, ...entry } = body;
+  const fields = ["id", "label", "labelEn", "category", "adapter", "baseUrl", "credentialEnv",
+    "apiKeyRequired", "defaultModel", "modelSuggestions"];
+  if (typeof entry.label !== "string" || Object.keys(entry).some(key => !fields.includes(key))) {
+    throw new Error("Invalid relay");
+  }
+  if (secretValue !== undefined) {
+    if (typeof entry.credentialEnv !== "string" || typeof secretValue !== "string") throw new Error("Invalid credential");
+    validateSecret(entry.credentialEnv, secretValue);
+    registerRuntimeSecret(secretValue);
+    if (JSON.stringify(entry).includes(JSON.stringify(secretValue))) throw new Error("Credential in public fields");
+  }
+  const provider = saveLocalProvider(dataDir, entry);
+  if (provider.credentialEnv && typeof secretValue === "string") setSecret(dataDir, provider.credentialEnv, secretValue);
+  return provider;
 }
 
 export async function startDashboardServer(opts: {
@@ -187,7 +201,7 @@ export async function startDashboardServer(opts: {
   const adminToken = randomBytes(32).toString("hex");
   const validBootstrapTokens = new Map<string, number>();
   // sid -> origin-bound session proof（由客户端保存在内存/sessionStorage，防同 IP 其他端口窃用 Cookie）
-  const validSessions = new Map<string, string>();
+  const validSessions = new Map<string, { proof: string; origin: string }>();
   let lastHealthCheck: HealthCheckResult | undefined;
   let boundPort = 0;
 
@@ -228,7 +242,6 @@ export async function startDashboardServer(opts: {
   };
 
   const expectedRevisionSchema = z.string().min(1).optional();
-  const presetSchema = z.enum(["codex-deepseek", "cn-cloud", "global-flagship", "local-free"]);
 
   async function dispatchPanelTool(name: string, args: Record<string, unknown>) {
     if (!ALLOWED_PANEL_TOOLS.has(name)) {
@@ -299,6 +312,33 @@ export async function startDashboardServer(opts: {
   const runtimeDir = join(dataDir, "runtime");
   const runtimeFile = join(runtimeDir, "dashboard.json");
 
+  async function handleSubscriptionRequest(path: string, method: string, body: Record<string, unknown>) {
+    if (path === "/api/discover") {
+      z.object({}).strict().parse(body);
+      const discovery = await discoverLocalSubscriptions(dataDir, loadConfig(dataDir), loadProviderCatalog(dataDir));
+      return { ok: true, discovery };
+    }
+    let result;
+    if (path === "/api/secret" && method === "POST") {
+      const { envName, value } = secretInput.parse(body);
+      setSecret(dataDir, envName, value);
+      result = { envName, source: "vault" };
+    } else if (path === "/api/secret") {
+      const { envName } = secretName.parse(body);
+      deleteSecret(dataDir, envName);
+      result = { envName };
+    } else if (method === "POST") {
+      const provider = saveSubscriptionRelay(dataDir, body);
+      result = { providerId: provider.id };
+    } else {
+      const { id } = providerId.parse(body);
+      removeLocalProvider(dataDir, id);
+      result = { id };
+    }
+    lastHealthCheck = undefined;
+    return { ok: true, ...result, state: buildState() };
+  }
+
   async function handleRequest(req: IncomingMessage, res: ServerResponse) {
     if (!allowedHost(req.headers.host, boundPort)) {
       sendJson(res, 403, { error: "Forbidden Host" });
@@ -316,7 +356,7 @@ export async function startDashboardServer(opts: {
     const method = (req.method ?? "GET").toUpperCase();
 
     if (method === "GET" && path === "/healthz") {
-      sendJson(res, 200, { ok: true, host: "codex-dashboard", pid: process.pid, version: "3.0.0" });
+      sendJson(res, 200, { ok: true, host: "codex-dashboard", pid: process.pid, version: "3.1.0" });
       return;
     }
 
@@ -349,7 +389,7 @@ export async function startDashboardServer(opts: {
     // - 仅在不提交 token 时允许凭有效 Cookie + 已有会话证明复用
     // - 签发 HttpOnly+SameSite=Strict Cookie 的同时返回绑定当前源的 sessionProof（前端存 sessionStorage）
     if (method === "POST" && path === "/api/auth") {
-      if (!allowedOrigin(req.headers.origin, boundPort) || req.headers["x-m3t-request"] !== "1") {
+      if (!allowedOrigin(req)) {
         sendJson(res, 403, { error: "Invalid origin or missing header" });
         return;
       }
@@ -363,7 +403,7 @@ export async function startDashboardServer(opts: {
       const token = typeof body.token === "string" ? body.token.trim() : "";
       const cookies = parseCookies(req.headers.cookie);
       const existingSid = cookies[COOKIE_NAME];
-      const existingProof = existingSid ? validSessions.get(existingSid) : undefined;
+      const existing = existingSid ? validSessions.get(existingSid) : undefined;
       const providedProof =
         typeof req.headers["x-m3t-proof"] === "string" ? req.headers["x-m3t-proof"].trim() : "";
 
@@ -385,7 +425,7 @@ export async function startDashboardServer(opts: {
         if (existingSid) validSessions.delete(existingSid);
         const sid = randomBytes(32).toString("hex");
         const proof = randomBytes(32).toString("hex");
-        validSessions.set(sid, proof);
+        validSessions.set(sid, { proof, origin: req.headers.origin! });
         resetIdleTimer();
         sendJson(
           res,
@@ -396,9 +436,9 @@ export async function startDashboardServer(opts: {
         return;
       }
 
-      if (existingProof && providedProof && safeEqual(existingProof, providedProof)) {
+      if (existing && existing.origin === req.headers.origin && providedProof && safeEqual(existing.proof, providedProof)) {
         resetIdleTimer();
-        sendJson(res, 200, { ok: true, proof: existingProof });
+        sendJson(res, 200, { ok: true, proof: existing.proof });
         return;
       }
 
@@ -430,27 +470,43 @@ export async function startDashboardServer(opts: {
       return;
     }
 
-    // POST /api/tool（必须同时验证 HttpOnly Cookie + 源绑定的 X-M3T-Proof 会话证明 + 同源 Origin）
-    if (method === "POST" && path === "/api/tool") {
-      if (!allowedOrigin(req.headers.origin, boundPort) || req.headers["x-m3t-request"] !== "1") {
+    const write = (method === "POST" || method === "DELETE") && (path === "/api/secret" || path === "/api/provider");
+    const discover = method === "POST" && path === "/api/discover";
+    if (write || discover || (method === "POST" && path === "/api/tool")) {
+      if (!allowedOrigin(req)) {
         sendJson(res, 403, { error: "Forbidden origin" });
         return;
       }
       const cookies = parseCookies(req.headers.cookie);
       const sid = cookies[COOKIE_NAME];
-      const expectedProof = sid ? validSessions.get(sid) : undefined;
+      const session = sid ? validSessions.get(sid) : undefined;
       const providedProof =
         typeof req.headers["x-m3t-proof"] === "string" ? req.headers["x-m3t-proof"].trim() : "";
-      if (!expectedProof || !providedProof || !safeEqual(expectedProof, providedProof)) {
+      if (!session || session.origin !== req.headers.origin || !providedProof || !safeEqual(session.proof, providedProof)) {
         sendJson(res, 401, { error: "未认证会话或会话证明无效，请重新从 Codex 打开面板" });
+        return;
+      }
+      if ((write || discover) && !/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(req.headers["content-type"] ?? "")) {
+        sendJson(res, 415, { error: "Expected application/json" });
         return;
       }
       resetIdleTimer();
       let body: Record<string, unknown>;
       try {
-        body = await readJsonBody(req);
+        body = await readJsonBody(req, write || discover ? MAX_WRITE_BYTES : MAX_BODY_BYTES);
       } catch (err) {
-        sendJson(res, 400, { error: err instanceof Error ? err.message : "Bad request" });
+        sendJson(res, err instanceof BodyTooLarge ? 413 : 400, { error: "Invalid request body" });
+        return;
+      }
+      getVaultBackendInfo(dataDir);
+      if (write || discover) {
+        try {
+          const result = await handleSubscriptionRequest(path, method, body);
+          sendJson(res, 200, redactStructured(result));
+        } catch {
+          // Never serialize validation diagnostics or request fields from sensitive routes.
+          sendJson(res, 400, { error: "Invalid subscription request or unavailable storage" });
+        }
         return;
       }
       const name = typeof body.name === "string" ? body.name : "";
@@ -459,7 +515,7 @@ export async function startDashboardServer(opts: {
           ? (body.arguments as Record<string, unknown>)
           : {};
       const { status, result } = await dispatchPanelTool(name, args);
-      sendJson(res, status, result);
+      sendJson(res, status, redactStructured(result));
       return;
     }
 
@@ -506,15 +562,15 @@ export async function startDashboardServer(opts: {
   resetIdleTimer();
 
   if (opts.writeRuntimeFile) {
-    mkdirSync(runtimeDir, { recursive: true, mode: 0o700 });
+    ensurePrivateDirectory(runtimeDir);
     const info: DashboardRuntimeInfo = {
       pid: process.pid,
       port: boundPort,
       adminToken,
       startedAt: new Date().toISOString(),
-      version: "3.0.0",
+      version: "3.1.0",
     };
-    writeSecretFileAtomic(runtimeFile, JSON.stringify(info, null, 2) + "\n");
+    writePrivateAtomic(runtimeFile, JSON.stringify(info, null, 2) + "\n");
   }
 
   return {
@@ -576,7 +632,7 @@ async function fetchJson(url: string, init?: RequestInit): Promise<{ ok: boolean
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 3000);
   try {
-    const res = await fetch(url, { ...init, signal: controller.signal });
+    const res = await fetch(url, { ...init, redirect: "error", signal: controller.signal });
     const data = await res.json().catch(() => ({}));
     return { ok: res.ok, status: res.status, data };
   } catch {
@@ -598,17 +654,18 @@ export async function ensureCodexDashboard(
   const runtimeFile = join(runtimeDir, "dashboard.json");
   const urlFilePath = join(runtimeDir, "dashboard-url.txt");
   const lockPath = join(dataDir, "dashboard.lock");
-  mkdirSync(runtimeDir, { recursive: true, mode: 0o700 });
+  checkedPath(dataDir, "directory");
+  ensurePrivateDirectory(runtimeDir);
 
   let activePort = 0;
   let bootstrapToken = "";
   const tryReuseExisting = async (): Promise<boolean> => {
-    if (!existsSync(runtimeFile)) return false;
+    if (!checkedPath(runtimeFile, "file", true)) return false;
     try {
       const info = JSON.parse(readFileSync(runtimeFile, "utf8")) as DashboardRuntimeInfo;
-      if (!info?.port || !info?.adminToken) return false;
+      if (!Number.isInteger(info?.port) || info.port < 1 || info.port > 65535 || !info.adminToken) return false;
       const health = await fetchJson(`http://127.0.0.1:${info.port}/healthz`);
-      if (!health.ok) return false;
+      if (!health.ok || (health.data as { version?: string })?.version !== "3.1.0") return false;
       const issued = await fetchJson(`http://127.0.0.1:${info.port}/api/issue-token`, {
         method: "POST",
         headers: { Authorization: `Bearer ${info.adminToken}` },
@@ -649,7 +706,7 @@ export async function ensureCodexDashboard(
 
   const baseUrl = `http://127.0.0.1:${activePort}/`;
   const fullUrl = `${baseUrl}#t=${bootstrapToken}`;
-  writeSecretFileAtomic(urlFilePath, fullUrl + "\n");
+  writePrivateAtomic(urlFilePath, fullUrl + "\n");
 
   const shouldOpen = opts.openBrowser ?? process.env.M3T_OPEN_BROWSER !== "0";
   const opened = shouldOpen ? await openInBrowser(fullUrl) : false;

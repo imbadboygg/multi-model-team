@@ -16,6 +16,10 @@ export const SENSITIVE_ENV_VARS = [
   "SILICONFLOW_API_KEY",
   "OPENROUTER_API_KEY",
   "GEMINI_API_KEY",
+  "ZHIPU_CODING_API_KEY",
+  "DASHSCOPE_CODING_API_KEY",
+  "ARK_CODING_API_KEY",
+  "MOONSHOT_CODING_API_KEY",
   "AWS_SECRET_ACCESS_KEY",
   "AWS_SESSION_TOKEN",
 ];
@@ -23,8 +27,31 @@ export const SENSITIVE_ENV_VARS = [
 const SENSITIVE_KEY_ASSIGN =
   /(\\{0,4}["']?\b(?:[A-Z0-9]+[_-])*(?:api[_-]?key|auth[_-]?token|access[_-]?token|refresh[_-]?token|secret[_-]?access[_-]?key|session[_-]?token|token|password|passwd|secret)\b\\{0,4}["']?[ \t]*[:=][ \t]*)/gi;
 
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+export const SECRET_NAME = /^(?!AWS_)[A-Z][A-Z0-9_]*_(?:API_KEY|API_TOKEN|AUTH_TOKEN)$/;
+const runtimeSecrets = new Set<string>();
+
+function variants(value: string) {
+  const values = [value, JSON.stringify(value).slice(1, -1)];
+  try { values.push(encodeURIComponent(value)); } catch { /* Unpaired surrogate */ }
+  return values;
+}
+
+export function registerRuntimeSecret(value: string) {
+  if (value.length < 6 || runtimeSecrets.has(value)) return;
+  for (const variant of variants(value)) runtimeSecrets.add(variant);
+}
+
+export function clearRuntimeSecrets() {
+  runtimeSecrets.clear();
+}
+
+export function redactStructured<T>(value: T, scrub = (s: string) => redactSecrets(s)): T {
+  if (typeof value === "string") return scrub(value) as T;
+  if (Array.isArray(value)) return value.map(v => redactStructured(v, scrub)) as T;
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [scrub(k), redactStructured(v, scrub)])) as T;
+  }
+  return value;
 }
 
 /**
@@ -107,7 +134,17 @@ export function safeSetting(value: string, extraKeys: string[] = []): boolean {
 }
 
 export function redactSecrets(text: string, extraKeys: string[] = []): string {
-  let out = text
+  // Match complete values before generic patterns can mask only a prefix.
+  let out = text;
+  const secrets = new Set(runtimeSecrets);
+  for (const key of [...SENSITIVE_ENV_VARS, ...extraKeys]) {
+    const val = credentialValue(key);
+    if (val && val.length >= 6) for (const variant of variants(val)) secrets.add(variant);
+  }
+  for (const value of [...secrets].sort((a, b) => b.length - a.length)) {
+    if (out.includes(value)) out = out.replaceAll(value, MASK);
+  }
+  out = out
     // PEM 私钥块
     .replace(/-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----[\s\S]*?(?:-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----|$)/gi, MASK)
     // Authorization Bearer / Basic 凭证
@@ -122,13 +159,6 @@ export function redactSecrets(text: string, extraKeys: string[] = []): string {
   // 常见平台令牌前缀
   out = out.replace(/\b(?:sk-(?:proj-|ant-)?|gh[pousr]_|github_pat_|xox[baprs]-)[a-z0-9_.-]+/gi, MASK);
 
-  // 动态脱敏当前进程已加载的敏感环境变量原值（长度 >= 6，避免误伤短词）
-  for (const key of [...SENSITIVE_ENV_VARS, ...extraKeys]) {
-    const val = credentialValue(key);
-    if (val && val.length >= 6 && out.includes(val)) {
-      out = out.replace(new RegExp(escapeRegExp(val), "g"), MASK);
-    }
-  }
   return out;
 }
 

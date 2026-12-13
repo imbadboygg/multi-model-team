@@ -1,10 +1,11 @@
 import { accessSync, constants, existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
-import type { AdapterKind, CapabilityMode, EnvironmentProbe, MemberProbe, PluginConfig, ProviderSpec, RoleId, RoleStatus } from "../shared/types.js";
+import type { AdapterKind, CapabilityMode, EnvironmentProbe, MemberProbe, PluginConfig, ProviderSpec, RoleId, RoleStatus, SecretSource, SubscriptionDiscovery } from "../shared/types.js";
 import { localPaths, modelSchema } from "./config.js";
 import { loadProviderCatalog } from "./providers/catalog.js";
-import { credentialValue } from "./security.js";
+import { readLimitedJson } from "./providers/http.js";
+import { getSecretSource, getVaultBackendInfo, hasSecret } from "./secrets.js";
 
 function executable(path?: string | null) {
   if (!path) return null;
@@ -62,6 +63,28 @@ export function findClaudeExecutable(customPath?: string | null): string | null 
     ?? onPath("claude") ?? executable(join(homedir(), ".local", "bin", name));
 }
 
+export function findGeminiExecutable(customPath?: string | null): string | null {
+  const bin = join(homedir(), ".local", "bin", "gemini");
+  return executable(customPath) ?? executable(process.env.M3T_GEMINI_PATH) ?? executable(process.env.GEMINI_BIN)
+    ?? onPath("gemini") ?? executable(bin)
+    ?? (process.platform === "win32" ? executable(bin + ".cmd") ?? executable(bin + ".exe") : null);
+}
+
+function cliStatus(dataDir: string) {
+  const paths = localPaths(dataDir);
+  const home = homedir();
+  return {
+    codexPath: findCodexExecutable(paths.codexPath),
+    claudePath: findClaudeExecutable(paths.claudePath),
+    geminiPath: findGeminiExecutable(),
+    codexLoggedIn: existsSync(join(process.env.CODEX_HOME || join(home, ".codex"), "auth.json"))
+      || hasSecret(dataDir, "CODEX_API_KEY"),
+    claudeLoggedIn: existsSync(join(home, ".claude", ".credentials.json")) || existsSync(join(home, ".claude", "settings.json"))
+      || hasSecret(dataDir, "ANTHROPIC_API_KEY") || hasSecret(dataDir, "ANTHROPIC_AUTH_TOKEN"),
+    geminiLoggedIn: existsSync(join(home, ".gemini", "oauth_creds.json")) || hasSecret(dataDir, "GEMINI_API_KEY"),
+  };
+}
+
 function readJson(...parts: string[]) {
   try { return JSON.parse(readFileSync(join(homedir(), ...parts), "utf8").replace(/^\uFEFF/, "")); }
   catch { return null; }
@@ -95,19 +118,25 @@ export function capabilityMode(adapter: AdapterKind, role: RoleId, readonly = fa
 export function probeEnvironment(
   config: PluginConfig, dataDir: string, providers = loadProviderCatalog(dataDir),
 ): EnvironmentProbe {
-  const paths = localPaths(dataDir);
-  const codexPath = findCodexExecutable(paths.codexPath);
-  const claudePath = findClaudeExecutable(paths.claudePath);
+  const vaultBackend = getVaultBackendInfo(dataDir);
+  const cli = cliStatus(dataDir);
+  const { codexPath, claudePath, geminiPath, codexLoggedIn, claudeLoggedIn, geminiLoggedIn } = cli;
   const codexCachedModels = readCodexCachedModels();
-  const codexLoggedIn = existsSync(join(homedir(), ".codex", "auth.json")) || present(process.env.CODEX_API_KEY);
-  const usesDeepSeek = claudeUsesDeepSeek();
-  const detectedCredentials = Object.fromEntries(providers.flatMap(p =>
-    p.credentialEnv ? [[p.credentialEnv, !!credentialValue(p.credentialEnv)]] : []));
+  const usesDeepSeek = config.members.some(m => m.providerId === "claude-code" && /^deepseek/i.test(m.model))
+    && claudeUsesDeepSeek();
+  const detectedCredentials: Record<string, boolean> = {};
+  const secretSources: Record<string, SecretSource> = {};
+  for (const { credentialEnv } of providers) {
+    if (!credentialEnv) continue;
+    secretSources[credentialEnv] = getSecretSource(dataDir, credentialEnv);
+    detectedCredentials[credentialEnv] = secretSources[credentialEnv] !== "none";
+  }
   function probe(m: PluginConfig["members"][number], p?: ProviderSpec): MemberProbe {
     const adapter = p?.adapter ?? "openai-chat";
     const credentialEnv = p?.credentialEnv ?? null;
     const credentialSet = !!credentialEnv && detectedCredentials[credentialEnv] === true;
-    const detectedPath = adapter === "codex-cli" ? codexPath : adapter === "claude-cli" ? claudePath : null;
+    const detectedPath = adapter === "codex-cli" ? codexPath : adapter === "claude-cli" ? claudePath
+      : adapter === "gemini-cli" ? geminiPath : null;
     const info = {
       memberId: m.id, name: m.name, providerId: m.providerId, adapter, enabled: m.enabled,
       detectedPath, credentialEnv, credentialSet, capabilities: p?.capabilities ?? [],
@@ -124,12 +153,17 @@ export function probeEnvironment(
         if (!codexPath) return result("missing", "未找到 Codex CLI", "安装 Codex 或设置 M3T_CODEX_PATH");
         return codexLoggedIn ? result("ready", "已发现 Codex 和本地登录信息")
           : result("degraded", "已发现 Codex，尚未确认登录状态", "运行 codex login 并执行连通性检测");
+      case "gemini-cli":
+        if (!geminiPath) return result("missing", "未找到 Gemini CLI", "安装 Gemini CLI 或设置 M3T_GEMINI_PATH");
+        return geminiLoggedIn ? result("ready", "已发现 Gemini CLI 和本地登录信息")
+          : result("degraded", "尚未确认 Gemini 登录状态", "运行 gemini 登录");
       case "claude-cli":
         if (!claudePath) return result("missing", "未找到 Claude CLI", "安装 Claude 或设置 M3T_CLAUDE_PATH");
         if (/^deepseek/i.test(m.model) && !usesDeepSeek) {
           return result("missing", "Claude 未配置 DeepSeek", "请检查 Claude 的 DeepSeek 地址和凭据");
         }
-        return result("ready", usesDeepSeek ? "Claude 已配置 DeepSeek" : "已发现 Claude CLI");
+        return claudeLoggedIn ? result("ready", usesDeepSeek ? "Claude 已配置 DeepSeek" : "已发现 Claude CLI")
+          : result("degraded", "尚未确认 Claude 登录状态", "运行 claude login");
       case "clipboard":
         return result("degraded", "需手动转交提问包");
       default:
@@ -153,8 +187,56 @@ export function probeEnvironment(
   }
   return {
     platform: process.platform, nodeVersion: process.version, dataDir, configPath: join(dataDir, "config.json"),
-    localProvidersPath: join(dataDir, "providers.local.json"), codexPath, claudePath, codexLoggedIn,
+    localProvidersPath: join(dataDir, "providers.local.json"), ...cli, secretSources, vaultBackend,
     claudeUsesDeepSeek: usesDeepSeek, codexCachedModels, members, detectedCredentials,
     roles: { advisor: resolveRole("advisor"), worker: resolveRole("worker"), reviewer: resolveRole("reviewer") },
   };
+}
+
+const services = [
+  { providerId: "ollama", label: "Ollama", baseUrl: "http://127.0.0.1:11434/v1" },
+  { providerId: "lmstudio", label: "LM Studio", baseUrl: "http://127.0.0.1:1234/v1" },
+] as const;
+
+export async function discoverLocalSubscriptions(
+  dataDir: string, config: PluginConfig, providers = loadProviderCatalog(dataDir),
+): Promise<SubscriptionDiscovery> {
+  const cli = cliStatus(dataDir);
+  const members = new Set(config.members.map(m => m.providerId));
+  const paths = {
+    "codex-cli": [cli.codexPath, cli.codexLoggedIn],
+    "claude-cli": [cli.claudePath, cli.claudeLoggedIn],
+    "gemini-cli": [cli.geminiPath, cli.geminiLoggedIn],
+  } as const;
+  const cliSubscriptions = providers.flatMap(p => {
+    if (p.adapter !== "codex-cli" && p.adapter !== "claude-cli" && p.adapter !== "gemini-cli") return [];
+    const [detectedPath, loggedIn] = paths[p.adapter];
+    return [{ providerId: p.id, label: p.label, installed: !!detectedPath, loggedIn, detectedPath,
+      loginCommand: p.loginCommand!, alreadyInMembers: members.has(p.id) }];
+  });
+  const configuredCodingPlans = providers.flatMap(p => p.category === "subscription" && p.credentialEnv
+    ? [{ providerId: p.id, label: p.label, credentialEnv: p.credentialEnv,
+      source: getSecretSource(dataDir, p.credentialEnv), alreadyInMembers: members.has(p.id) }] : []);
+  // Discovery never follows a configured endpoint or sends credentials.
+  const localServices = await Promise.all(services.map(async service => {
+    const info = { ...service, alreadyInMembers: members.has(service.providerId) };
+    try {
+      const signal = AbortSignal.timeout(400);
+      const response = await fetch(service.baseUrl + "/models", { signal, redirect: "error", credentials: "omit" });
+      if (!response.ok) {
+        void response.body?.cancel().catch(() => {});
+        throw new Error("Service unavailable");
+      }
+      const json = await readLimitedJson(response, 64 * 1024, signal) as { data?: unknown };
+      if (!Array.isArray(json?.data)) throw new Error("Invalid model list");
+      const models = json.data.flatMap(item => {
+        const model = modelSchema.safeParse(item?.id);
+        return model.success ? [model.data] : [];
+      });
+      return { ...info, reachable: true, models: [...new Set(models)] };
+    } catch {
+      return { ...info, reachable: false, models: [] };
+    }
+  }));
+  return { scannedAt: new Date().toISOString(), cliSubscriptions, localServices, configuredCodingPlans };
 }

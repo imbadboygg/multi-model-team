@@ -1,13 +1,43 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import type { EffortLevel, SandboxMode } from "../../shared/types.js";
 import { effortSchema, modelSchema } from "../config.js";
 import { runSubprocess, systemProgram } from "../runner.js";
-import { redactSecrets } from "../security.js";
+import { redactSecrets, SENSITIVE_ENV_VARS } from "../security.js";
+import { resolveSecret } from "../secrets.js";
 import { failure, type Outcome } from "./common.js";
 
 const validSession = /^[\w][\w.-]{0,127}$/;
+
+const childKeys = [
+  "PATH", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "SystemRoot", "WINDIR", "COMSPEC", "PATHEXT",
+  "TEMP", "TMP", "TMPDIR", "USER", "USERNAME", "LANG", "LC_ALL", "TERM", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR",
+  "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS",
+];
+
+export function buildChildEnv(allowedSecretKeys: string[], extra: Record<string, string> = {}) {
+  const env: Record<string, string> = { PYTHONIOENCODING: "utf-8" };
+  for (const name of [...childKeys, ...allowedSecretKeys]) {
+    const value = process.env[name];
+    if (value !== undefined) env[name] = value;
+  }
+  for (const [name, value] of Object.entries(extra)) {
+    if ((SENSITIVE_ENV_VARS.includes(name.toUpperCase()) || /_(?:KEY|TOKEN|SECRET|PASSWORD)$/i.test(name))
+        && !allowedSecretKeys.includes(name)) continue;
+    env[name] = value;
+  }
+  return env;
+}
+
+function cliEnv(dataDir: string | undefined, keys: string[], extra: Record<string, string> = {}) {
+  const env = buildChildEnv(keys, extra);
+  if (dataDir) for (const name of keys) {
+    const value = resolveSecret(dataDir, name);
+    if (value) env[name] = value;
+  }
+  return env;
+}
 
 export function extractCodexSessionId(jsonl: string): string | null {
   for (const line of jsonl.split(/\r?\n/)) {
@@ -63,6 +93,7 @@ function lastMessage(jsonl: string): string {
 }
 
 interface CodexCall {
+  dataDir?: string;
   command: string;
   cwd: string;
   prompt: string;
@@ -146,7 +177,11 @@ export async function codex(call: CodexCall): Promise<Outcome> {
       stdin: prompt,
       timeoutSec,
       signal,
-      env: { M3T_DEPTH: String(nextDepth), M3T_CHILD: "1" },
+      minimalEnv: true,
+      env: cliEnv(call.dataDir, ["CODEX_API_KEY", "OPENAI_API_KEY"], {
+        M3T_DEPTH: String(nextDepth), M3T_CHILD: "1",
+        ...(process.env.CODEX_HOME && { CODEX_HOME: process.env.CODEX_HOME }),
+      }),
     });
     const sessionId = extractCodexSessionId(result.stdout) ?? call.resumeSessionId;
     if (result.aborted) return { ...failure("codex", model, "Codex 执行已取消", true), sessionId };
@@ -203,6 +238,7 @@ export function isModelUnsupportedError(text: string): boolean {
 }
 
 interface ClaudeCall {
+  dataDir?: string;
   command: string;
   cwd?: string;
   model: string;
@@ -227,7 +263,14 @@ export async function claude(call: ClaudeCall): Promise<Outcome> {
       "--append-system-prompt", system, "--model", modelSchema.parse(model),
     ];
     if (health) args.push("--effort", "low", "--no-session-persistence");
-    const result = await runSubprocess({ command, args, stdin: task, cwd, timeoutSec: remaining, signal });
+    const deepseek = /^deepseek/i.test(call.model);
+    const keys = deepseek ? ["DEEPSEEK_API_KEY"] : ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"];
+    const result = await runSubprocess({
+      command, args, stdin: task, cwd, timeoutSec: remaining, signal, minimalEnv: true,
+      env: cliEnv(call.dataDir, keys, {
+        ...(process.env.CLAUDE_CONFIG_DIR && { CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR }),
+      }),
+    });
     if (result.aborted || result.timedOut) {
       return failure("claude-code", model, result.aborted ? "Claude 请求已取消" : "Claude 请求超时", true);
     }
@@ -243,5 +286,48 @@ export async function claude(call: ClaudeCall): Promise<Outcome> {
       ...failure("claude-code", model, result.stderr.trim() || "Claude 没有返回有效内容"),
       exitCode: result.exitCode || 1,
     };
+  }
+}
+
+interface GeminiCall {
+  dataDir?: string;
+  command: string;
+  cwd?: string;
+  model: string;
+  prompt: string;
+  timeoutSec: number;
+  signal?: AbortSignal;
+}
+
+export async function gemini(call: GeminiCall): Promise<Outcome> {
+  const { command, cwd, timeoutSec, signal } = call;
+  const model = modelSchema.parse(call.model);
+  const fail = (message: string, timedOut = false) => failure("gemini-cli", model, redactSecrets(message), timedOut);
+  if (signal?.aborted) return fail("Gemini 请求已取消", true);
+  const temp = mkdtempSync(join(tmpdir(), "m3t-gemini-"));
+  try {
+    const settings = join(temp, "settings.json");
+    writeFileSync(settings, JSON.stringify({
+      tools: { core: ["read_file", "list_directory", "glob", "search_file_content"] },
+      admin: { mcp: { enabled: false }, extensions: { enabled: false }, skills: { enabled: false } },
+      hooksConfig: { enabled: false }, security: { disableYoloMode: true }, advanced: { ignoreLocalEnv: true },
+    }), { flag: "wx", mode: 0o600 });
+    const result = await runSubprocess({
+      command, args: ["-m", model, "--output-format", "json"], stdin: call.prompt,
+      cwd: cwd ?? temp, timeoutSec, signal, minimalEnv: true,
+      env: cliEnv(call.dataDir, ["GEMINI_API_KEY"], { GEMINI_CLI_SYSTEM_SETTINGS_PATH: settings }),
+    });
+    if (result.aborted || signal?.aborted) return fail("Gemini 请求已取消", true);
+    if (result.timedOut) return fail("Gemini 请求超时", true);
+    if (result.exitCode !== 0) return { ...fail(result.stderr.trim() || "Gemini 执行失败"), exitCode: result.exitCode };
+    let output = result.stdout.trim();
+    try {
+      const parsed = JSON.parse(output);
+      output = typeof parsed?.response === "string" ? parsed.response.trim() : "";
+    } catch { /* Older clients may return plain text. */ }
+    if (!output) return fail("Gemini 没有返回有效内容");
+    return { provider: "gemini-cli", model, status: "ok", exitCode: 0, output: redactSecrets(output) };
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
   }
 }

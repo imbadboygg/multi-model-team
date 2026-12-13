@@ -8,7 +8,8 @@ const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const PLUGIN_NAME = "multi-model-team";
 const files = [
   "plugin.json", "mcp_config.json", "assets", "rules", "skills", "dist/server.mjs",
-  "dist/dashboard.html", "README.md", "README.en.md", "LICENSE",
+  "dist/dashboard.html", "dist/dashboard-server.mjs", "dist/add-subscription.mjs", "scripts/add-subscription.mjs",
+  "README.md", "README.en.md", "LICENSE",
 ];
 
 function assertSafeTarget(target) {

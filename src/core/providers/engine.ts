@@ -7,7 +7,7 @@ import { modelSchema } from "../config.js";
 import { capabilityMode, probeEnvironment } from "../envprobe.js";
 import { assertSafeDir, redactSecrets } from "../security.js";
 import { loadProviderCatalog } from "./catalog.js";
-import { claude, codex, copyPacket, parseReviewVerdict } from "./cli.js";
+import { claude, codex, copyPacket, gemini, parseReviewVerdict } from "./cli.js";
 import { failure, finishRun, type Outcome } from "./common.js";
 import { chat } from "./http.js";
 import { readReviewDiff, reviewError, reviewPrompt, type ReviewScope } from "./review.js";
@@ -46,6 +46,7 @@ const instructions = {
 };
 
 interface Invocation {
+  dataDir: string;
   member: MemberConfig;
   probe: MemberProbe;
   provider: ProviderSpec;
@@ -65,6 +66,7 @@ interface Invocation {
 export async function invokeMember(call: Invocation): Promise<Outcome> {
   const { member, probe, provider, role, model, effort, timeoutSec, signal, cwd, worker, health, system, task } = call;
   const command = probe.detectedPath;
+  const dataDir = call.dataDir;
   const fail = (message: string, timeout = false) => failure(provider.id, model, message, timeout);
   if (signal?.aborted) return fail("任务已取消", true);
   if (!probe.available) return fail(probe.detail);
@@ -72,6 +74,7 @@ export async function invokeMember(call: Invocation): Promise<Outcome> {
     case "codex-cli": {
       if (!command) return fail("未找到 Codex CLI");
       return codex({
+        dataDir,
         command, cwd: cwd ?? tmpdir(), prompt: worker ? task : [system, task].filter(Boolean).join("\n"),
         model, effort: effort ?? "high", timeoutSec, signal, health,
         readonly: role !== "worker" || worker?.readonly || health,
@@ -81,8 +84,12 @@ export async function invokeMember(call: Invocation): Promise<Outcome> {
     }
     case "claude-cli":
       if (!command) return fail("未找到 Claude CLI");
-      return claude({ command, model, apiModel: member.apiModel, cwd: role === "reviewer" ? undefined : cwd,
+      return claude({ command, dataDir, model, apiModel: member.apiModel, cwd: role === "reviewer" ? undefined : cwd,
         system, task, timeoutSec, signal, health });
+    case "gemini-cli":
+      if (!command) return fail("未找到 Gemini CLI");
+      return gemini({ command, dataDir, model, cwd: role === "reviewer" || health ? undefined : cwd,
+        prompt: [system, task].filter(Boolean).join("\n"), timeoutSec, signal });
     case "clipboard": {
       if (health) return fail("剪贴板接力无法进行实时连通检测");
       const packet = redactSecrets([
@@ -95,7 +102,7 @@ export async function invokeMember(call: Invocation): Promise<Outcome> {
       return { provider: provider.id, model, status: "clipboard", exitCode: copied ? 0 : 1, output: message + "\n" + packet };
     }
     default:
-      return chat({ provider, model, system, task, timeoutSec, effort, signal });
+      return chat({ dataDir, provider, model, system, task, timeoutSec, effort, signal });
   }
 }
 
@@ -183,7 +190,7 @@ async function dispatch(opts: Options, job: Job) {
       try {
         result = timeoutSec > 0 && remaining <= 0 ? fail("任务超时", true)
           : await invokeMember({
-            member, probe, provider, role, model, effort, timeoutSec: remaining, signal, cwd, worker, system, task,
+            dataDir, member, probe, provider, role, model, effort, timeoutSec: remaining, signal, cwd, worker, system, task,
           });
       } catch (error) {
         result = fail(redactSecrets(error instanceof Error ? error.message : "成员调用失败", keys));
@@ -194,7 +201,7 @@ async function dispatch(opts: Options, job: Job) {
       }
       if (result.status === "ok" && worker && adapter !== "codex-cli") {
         result.status = "suggest";
-        result.output = (adapter === "claude-cli" ? "【CLI 只读建议】" : "【纯 API 只读建议】") +
+        result.output = (adapter === "claude-cli" || adapter === "gemini-cli" ? "【CLI 只读建议】" : "【纯 API 只读建议】") +
           "未修改工作区文件\n" + result.output;
       }
       if (result.status === "ok" && review) {
