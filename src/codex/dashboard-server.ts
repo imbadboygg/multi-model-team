@@ -17,6 +17,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import type { DashboardState, HealthCheckResult } from "../shared/types.js";
+import { CliLoginBusyError, cliLoginProvider, createCliLoginManager } from "../core/cli-login.js";
 import {
   applyTeamPreset,
   loadConfig,
@@ -27,16 +28,20 @@ import {
 } from "../core/config.js";
 import { discoverLocalSubscriptions, probeEnvironment } from "../core/envprobe.js";
 import { probeSingleMember, runHealthCheck } from "../core/health.js";
-import { withFileLockAsync } from "../core/lock.js";
-import { loadProviderCatalog, presetSchema, removeLocalProvider, saveLocalProvider, TEAM_PRESETS } from "../core/providers/catalog.js";
+import { withFileLock, withFileLockAsync } from "../core/lock.js";
+import { BUILTIN_PROVIDERS, loadProviderCatalog, presetSchema, removeLocalProvider, saveLocalProvider, TEAM_PRESETS } from "../core/providers/catalog.js";
 import { checkedPath, ensurePrivateDirectory, writePrivateAtomic } from "../core/private-files.js";
-import { redactSecrets, redactStructured, registerRuntimeSecret } from "../core/security.js";
-import { deleteSecret, getVaultBackendInfo, setSecret, validateSecret } from "../core/secrets.js";
+import { credentialValue, redactSecrets, redactStructured, registerRuntimeSecret, SENSITIVE_ENV_VARS } from "../core/security.js";
+import { deleteSecret, getSecretSource, getVaultBackendInfo, resolveSecret, setSecret, validateSecret } from "../core/secrets.js";
 import { clearHistory, getRunDetail, listRuns } from "../core/store.js";
 
 const filename = fileURLToPath(import.meta.url);
+const DASHBOARD_VERSION = "3.1.1";
 const MAX_BODY_BYTES = 512 * 1024;
 const MAX_WRITE_BYTES = 16 * 1024;
+const MAX_LOGIN_BYTES = 4 * 1024;
+const loginInput = z.object({ providerId: cliLoginProvider }).strict();
+const emptyInput = z.object({}).strict();
 const secretName = z.object({ envName: z.string() }).strict();
 const secretInput = secretName.extend({ value: z.string() });
 const providerId = z.object({ id: z.string() }).strict();
@@ -170,24 +175,93 @@ function allowedOrigin(req: IncomingMessage): boolean {
   return req.headers.origin === "http://" + req.headers.host && req.headers["x-m3t-request"] === "1";
 }
 
+const RESERVED_RELAY_ENVS = new Set([
+  ...SENSITIVE_ENV_VARS.map(v => v.toUpperCase()),
+  ...BUILTIN_PROVIDERS.map(p => p.credentialEnv?.toUpperCase()).filter((v): v is string => !!v),
+]);
+
 // Shared by the authenticated broker and the terminal wizard. The secret is
 // separated before the strict local-provider schema or its writer sees it.
 export function saveSubscriptionRelay(dataDir: string, body: Record<string, unknown>) {
-  const { secretValue, ...entry } = body;
+  const { secretValue, createOnly, ...entry } = body;
   const fields = ["id", "label", "labelEn", "category", "adapter", "baseUrl", "credentialEnv",
     "apiKeyRequired", "defaultModel", "modelSuggestions"];
-  if (typeof entry.label !== "string" || Object.keys(entry).some(key => !fields.includes(key))) {
+  if (
+    typeof entry.label !== "string"
+    || typeof entry.id !== "string"
+    || (createOnly !== undefined && typeof createOnly !== "boolean")
+    || Object.keys(entry).some(key => !fields.includes(key))
+  ) {
     throw new Error("Invalid relay");
   }
+  const normalizedId = entry.id.trim().toLowerCase();
   if (secretValue !== undefined) {
     if (typeof entry.credentialEnv !== "string" || typeof secretValue !== "string") throw new Error("Invalid credential");
     validateSecret(entry.credentialEnv, secretValue);
     registerRuntimeSecret(secretValue);
     if (JSON.stringify(entry).includes(JSON.stringify(secretValue))) throw new Error("Credential in public fields");
   }
-  const provider = saveLocalProvider(dataDir, entry);
-  if (provider.credentialEnv && typeof secretValue === "string") setSecret(dataDir, provider.credentialEnv, secretValue);
-  return provider;
+  // B2 彻底修复：使用跨进程文件锁包裹冲突检查、密钥写入、中转落盘与条件回滚，杜绝并发竞态与凭据串用
+  return withFileLock(join(dataDir, "runtime", "relay.lock"), () => {
+    const existingCatalog = loadProviderCatalog(dataDir);
+    const existingRelay = existingCatalog.find(p => p.source === "local" && p.id.toLowerCase() === normalizedId);
+    if (createOnly === true && existingRelay) {
+      throw new Error("Custom relay ID already exists");
+    }
+    if (typeof entry.credentialEnv === "string" && entry.credentialEnv.trim()) {
+      const envName = entry.credentialEnv.trim();
+      const envUpper = envName.toUpperCase();
+      if (RESERVED_RELAY_ENVS.has(envUpper)) {
+        throw new Error("Custom relay cannot reuse a built-in provider or CLI credential env var");
+      }
+      if (existingCatalog.some(p => p.source === "local" && p.id.toLowerCase() !== normalizedId && p.credentialEnv?.toUpperCase() === envUpper)) {
+        throw new Error("Custom relay credential env var is already used by another relay");
+      }
+      if (credentialValue(envName)) {
+        throw new Error("Custom relay cannot reuse an existing host environment variable");
+      }
+      const inVault = getSecretSource(dataDir, envName) === "vault";
+      // 新建中转禁止绑定或覆盖已存在的仓内凭据；修改已有中转的端点时禁止静默继承旧密钥
+      if (!existingRelay && inVault) {
+        throw new Error("New custom relay cannot bind an existing vault credential");
+      }
+      if (
+        existingRelay
+        && typeof entry.baseUrl === "string"
+        && existingRelay.baseUrl !== entry.baseUrl.trim()
+        && existingRelay.credentialEnv?.toUpperCase() === envUpper
+        && secretValue === undefined
+      ) {
+        throw new Error("Changing a custom relay endpoint requires providing a new credential");
+      }
+    }
+    let wroteSecret = false;
+    let hadVaultSecret = false;
+    let previousVaultSecret: string | undefined;
+    if (typeof entry.credentialEnv === "string" && typeof secretValue === "string") {
+      hadVaultSecret = getSecretSource(dataDir, entry.credentialEnv) === "vault";
+      if (hadVaultSecret) previousVaultSecret = resolveSecret(dataDir, entry.credentialEnv);
+      setSecret(dataDir, entry.credentialEnv, secretValue);
+      wroteSecret = true;
+    }
+    try {
+      return saveLocalProvider(dataDir, entry);
+    } catch (err) {
+      if (wroteSecret && typeof entry.credentialEnv === "string" && typeof secretValue === "string") {
+        try {
+          // 仅当仓内值仍为本次写入的值时才回滚，防止覆盖其他进程期间写入的新密钥
+          if (resolveSecret(dataDir, entry.credentialEnv) === secretValue) {
+            if (hadVaultSecret && previousVaultSecret !== undefined) {
+              setSecret(dataDir, entry.credentialEnv, previousVaultSecret);
+            } else {
+              deleteSecret(dataDir, entry.credentialEnv);
+            }
+          }
+        } catch { /* best-effort rollback */ }
+      }
+      throw err;
+    }
+  });
 }
 
 export async function startDashboardServer(opts: {
@@ -197,6 +271,7 @@ export async function startDashboardServer(opts: {
   writeRuntimeFile?: boolean;
 } = {}): Promise<StartedDashboardServer> {
   const dataDir = resolveDataDir(opts.dataDir);
+  const cliLogin = createCliLoginManager(dataDir);
   const idleMs = opts.idleTimeoutMs ?? IDLE_TIMEOUT_MS;
   const adminToken = randomBytes(32).toString("hex");
   const validBootstrapTokens = new Map<string, number>();
@@ -313,8 +388,21 @@ export async function startDashboardServer(opts: {
   const runtimeFile = join(runtimeDir, "dashboard.json");
 
   async function handleSubscriptionRequest(path: string, method: string, body: Record<string, unknown>) {
+    if (path === "/api/cli-login") {
+      const { providerId } = loginInput.parse(body);
+      const login = await cliLogin.start(providerId);
+      lastHealthCheck = undefined;
+      return { ok: true, login, state: buildState() };
+    }
+    if (path === "/api/cli-login-status") {
+      emptyInput.parse(body);
+      const login = cliLogin.getStatus();
+      const state = buildState();
+      const discovery = await discoverLocalSubscriptions(dataDir, state.config, state.providers);
+      return { ok: true, login, state, discovery };
+    }
     if (path === "/api/discover") {
-      z.object({}).strict().parse(body);
+      emptyInput.parse(body);
       const discovery = await discoverLocalSubscriptions(dataDir, loadConfig(dataDir), loadProviderCatalog(dataDir));
       return { ok: true, discovery };
     }
@@ -356,7 +444,7 @@ export async function startDashboardServer(opts: {
     const method = (req.method ?? "GET").toUpperCase();
 
     if (method === "GET" && path === "/healthz") {
-      sendJson(res, 200, { ok: true, host: "codex-dashboard", pid: process.pid, version: "3.1.0" });
+      sendJson(res, 200, { ok: true, host: "codex-dashboard", pid: process.pid, version: DASHBOARD_VERSION });
       return;
     }
 
@@ -472,7 +560,9 @@ export async function startDashboardServer(opts: {
 
     const write = (method === "POST" || method === "DELETE") && (path === "/api/secret" || path === "/api/provider");
     const discover = method === "POST" && path === "/api/discover";
-    if (write || discover || (method === "POST" && path === "/api/tool")) {
+    const login = method === "POST" && (path === "/api/cli-login" || path === "/api/cli-login-status");
+    const broker = write || discover || login;
+    if (broker || (method === "POST" && path === "/api/tool")) {
       if (!allowedOrigin(req)) {
         sendJson(res, 403, { error: "Forbidden origin" });
         return;
@@ -486,26 +576,27 @@ export async function startDashboardServer(opts: {
         sendJson(res, 401, { error: "未认证会话或会话证明无效，请重新从 Codex 打开面板" });
         return;
       }
-      if ((write || discover) && !/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(req.headers["content-type"] ?? "")) {
+      if (broker && !/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(req.headers["content-type"] ?? "")) {
         sendJson(res, 415, { error: "Expected application/json" });
         return;
       }
       resetIdleTimer();
       let body: Record<string, unknown>;
       try {
-        body = await readJsonBody(req, write || discover ? MAX_WRITE_BYTES : MAX_BODY_BYTES);
+        body = await readJsonBody(req, login ? MAX_LOGIN_BYTES : broker ? MAX_WRITE_BYTES : MAX_BODY_BYTES);
       } catch (err) {
         sendJson(res, err instanceof BodyTooLarge ? 413 : 400, { error: "Invalid request body" });
         return;
       }
       getVaultBackendInfo(dataDir);
-      if (write || discover) {
+      if (broker) {
         try {
           const result = await handleSubscriptionRequest(path, method, body);
           sendJson(res, 200, redactStructured(result));
-        } catch {
+        } catch (err) {
           // Never serialize validation diagnostics or request fields from sensitive routes.
-          sendJson(res, 400, { error: "Invalid subscription request or unavailable storage" });
+          if (err instanceof CliLoginBusyError) sendJson(res, 409, { error: err.message });
+          else sendJson(res, 400, { error: "Invalid subscription request or unavailable storage" });
         }
         return;
       }
@@ -532,6 +623,7 @@ export async function startDashboardServer(opts: {
   const closeServer = async () => {
     if (closed) return;
     closed = true;
+    cliLogin.dispose();
     if (idleTimer) clearTimeout(idleTimer);
     if (opts.writeRuntimeFile) {
       try {
@@ -568,7 +660,7 @@ export async function startDashboardServer(opts: {
       port: boundPort,
       adminToken,
       startedAt: new Date().toISOString(),
-      version: "3.1.0",
+      version: DASHBOARD_VERSION,
     };
     writePrivateAtomic(runtimeFile, JSON.stringify(info, null, 2) + "\n");
   }
@@ -665,7 +757,7 @@ export async function ensureCodexDashboard(
       const info = JSON.parse(readFileSync(runtimeFile, "utf8")) as DashboardRuntimeInfo;
       if (!Number.isInteger(info?.port) || info.port < 1 || info.port > 65535 || !info.adminToken) return false;
       const health = await fetchJson(`http://127.0.0.1:${info.port}/healthz`);
-      if (!health.ok || (health.data as { version?: string })?.version !== "3.1.0") return false;
+      if (!health.ok || (health.data as { version?: string })?.version !== DASHBOARD_VERSION) return false;
       const issued = await fetchJson(`http://127.0.0.1:${info.port}/api/issue-token`, {
         method: "POST",
         headers: { Authorization: `Bearer ${info.adminToken}` },

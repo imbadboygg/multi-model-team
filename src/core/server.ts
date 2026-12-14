@@ -100,7 +100,7 @@ function summary({ env }: Pick<DashboardState, "env">) {
 class TeamServer extends McpServer {
   private readonly dir: string;
   constructor(dir: string) {
-    super({ name: "multi-model-team", version: "3.1.0" });
+    super({ name: "multi-model-team", version: "3.1.1" });
     this.dir = dir;
   }
 

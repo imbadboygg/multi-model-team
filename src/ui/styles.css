@@ -503,3 +503,48 @@ html, body {
 
 .pill-vault { background: rgba(129, 140, 248, 0.16); color: #6366f1; }
 [data-theme="dark"] .pill-vault { color: #a5b4fc; }
+
+a.btn { text-decoration: none; }
+
+.cli-login-banner {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-1);
+  border: 1px solid var(--info);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+}
+
+.cli-login-banner.ok { border-color: var(--ok); background: var(--ok-bg); color: var(--ok); }
+.cli-login-banner.err { border-color: var(--err); background: var(--err-bg); color: var(--err); }
+
+.step-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--info-bg);
+  color: var(--info);
+  font-size: 11px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.row-inline { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.row-inline-sm { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.row-between { justify-content: space-between; }
+.sub-note { font-size: 11.5px; line-height: 1.4; }
+.spinner-sm { width: 14px; height: 14px; border-width: 2px; }
+.mt-10 { margin-top: 10px; }
+.mt-12 { margin-top: 12px; }
+.mb-4 { margin-bottom: 4px; }
+.mb-6 { margin-bottom: 6px; }
+.mb-8 { margin-bottom: 8px; }
+.m-0 { margin: 0; }

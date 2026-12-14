@@ -1,8 +1,13 @@
 import type { EffortLevel, ProviderSpec } from "../../shared/types.js";
-import { credentialValue, redactSecrets } from "../security.js";
+import { credentialValue, redactSecrets, SENSITIVE_ENV_VARS } from "../security.js";
 import { resolveSecret } from "../secrets.js";
-import { validEndpoint } from "./catalog.js";
+import { BUILTIN_PROVIDERS, validEndpoint } from "./catalog.js";
 import { failure, mapOpenAiReasoningEffort, type Outcome } from "./common.js";
+
+const RESERVED_RELAY_ENVS = new Set([
+  ...SENSITIVE_ENV_VARS.map(v => v.toUpperCase()),
+  ...BUILTIN_PROVIDERS.map(p => p.credentialEnv?.toUpperCase()).filter((v): v is string => !!v),
+]);
 
 interface ChatOptions {
   dataDir?: string;
@@ -58,6 +63,9 @@ export async function chat(opts: ChatOptions): Promise<Outcome> {
   const fail = (message: string, timeout = false) => failure(p.id, model, message, timeout);
   if (signal?.aborted) return fail("API 请求已取消", true);
   if (!p.baseUrl || !["openai-chat", "anthropic-messages"].includes(p.adapter)) return fail("无效的 API 配置");
+  if (p.source === "local" && p.credentialEnv && RESERVED_RELAY_ENVS.has(p.credentialEnv.trim().toUpperCase())) {
+    return fail("自定义中转禁止读取内置厂商或 CLI 专属凭据");
+  }
   const key = p.credentialEnv ? (opts.dataDir ? resolveSecret(opts.dataDir, p.credentialEnv) : credentialValue(p.credentialEnv)) : undefined;
   if (!key && p.apiKeyRequired !== false) return fail("请设置 " + p.credentialEnv);
   const anthropic = p.adapter === "anthropic-messages";

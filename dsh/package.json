@@ -1,7 +1,7 @@
 {
   "name": "dsh-multi-model-team",
-  "version": "3.0.0",
-  "description": "DeepSeek Harness 原生多模型协同插件：以 DSH 为总管，自由组合 GPT (Codex)、Gemini、Claude、通义千问、Kimi、智谱 GLM、豆包、OpenRouter、本地 Ollama 或剪贴板网页 AI，按岗位分工规划、开发与分级代码审查。",
+  "version": "3.1.1",
+  "description": "DeepSeek Harness 原生多模型协同插件：以 DSH 为总管，支持官方 CLI 一键网页登录、加密密钥仓免重启、国产 Coding Plan 与 20 个海内外 AI 预设，按岗位分工规划、开发与分级代码审查。",
   "keywords": [
     "dsh",
     "dsh-plugin",

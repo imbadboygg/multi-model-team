@@ -2,7 +2,7 @@
   "name": "multi-model-team",
   "displayName": "多模型协同团队",
   "description": "Antigravity 原生 MCP App 插件：自由组合任意 AI（Codex、Claude、DeepSeek、通义千问、Kimi、智谱 GLM、豆包、OpenRouter、本地 Ollama 或剪贴板网页 AI），按岗位分工规划、开发与分级代码审查。",
-  "version": "3.1.0",
+  "version": "3.1.1",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "打开三模型协同面板，检查一下 GPT 和 DeepSeek 的连接状态",

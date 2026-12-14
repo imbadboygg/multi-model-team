@@ -178,7 +178,103 @@ test("DSH Web API enforces fail-closed trust fence, optimistic config lock, reda
     assert.equal(rClearOk.read().statusCode, 200);
     assert.equal(getDshDashboardState(dir).recentRuns.length, 0);
 
-    // 8. 客户端 JS 语法合法
+    // 8. v3.1.1 新增路由：密钥仓写入/删除、中转站防碰撞、CLI 登录边界校验
+    const prevBackend = process.env.M3T_VAULT_BACKEND;
+    process.env.M3T_VAULT_BACKEND = "file";
+    try {
+      const rSecSave = mockReqRes({
+        method: "POST",
+        url: `${API_PREFIX}/secret`,
+        body: JSON.stringify({ envName: "ZHIPU_CODING_API_KEY", value: "dsh-vault-secret-999" }),
+      });
+      await handler(rSecSave.req, rSecSave.res);
+      assert.equal(rSecSave.read().statusCode, 200);
+      assert.equal(rSecSave.read().json.source, "vault");
+      assert.ok(!JSON.stringify(rSecSave.read().json).includes("dsh-vault-secret-999"));
+
+      const rSecDel = mockReqRes({
+        method: "DELETE",
+        url: `${API_PREFIX}/secret`,
+        body: JSON.stringify({ envName: "ZHIPU_CODING_API_KEY" }),
+      });
+      await handler(rSecDel.req, rSecDel.res);
+      assert.equal(rSecDel.read().statusCode, 200);
+      assert.equal(rSecDel.read().json.source, "none");
+
+      const rRelayBadEnv = mockReqRes({
+        method: "POST",
+        url: `${API_PREFIX}/provider`,
+        body: JSON.stringify({
+          id: "dsh-bad-relay", label: "Bad Relay", category: "subscription", adapter: "openai-chat",
+          baseUrl: "https://relay.example/v1", credentialEnv: "CODEX_API_KEY", defaultModel: "demo", createOnly: true,
+        }),
+      });
+      await handler(rRelayBadEnv.req, rRelayBadEnv.res);
+      assert.equal(rRelayBadEnv.read().statusCode, 400);
+
+      const rRelayOk = mockReqRes({
+        method: "POST",
+        url: `${API_PREFIX}/provider`,
+        body: JSON.stringify({
+          id: "dsh-sub-relay", label: "DSH Sub", category: "subscription", adapter: "openai-chat",
+          baseUrl: "https://relay.example/v1", credentialEnv: "M3T_RELAY_DSH_SUB_API_KEY",
+          defaultModel: "demo", createOnly: true, secretValue: "dsh-relay-secret-777",
+        }),
+      });
+      await handler(rRelayOk.req, rRelayOk.res);
+      assert.equal(rRelayOk.read().statusCode, 200);
+      assert.ok(!JSON.stringify(rRelayOk.read().json).includes("dsh-relay-secret-777"));
+
+      const rRelayDup = mockReqRes({
+        method: "POST",
+        url: `${API_PREFIX}/provider`,
+        body: JSON.stringify({
+          id: "dsh-sub-relay", label: "DSH Sub 2", category: "subscription", adapter: "openai-chat",
+          baseUrl: "https://other.example/v1", credentialEnv: "M3T_RELAY_DSH_SUB_2_API_KEY",
+          defaultModel: "demo", createOnly: true, secretValue: "dsh-relay-secret-888",
+        }),
+      });
+      await handler(rRelayDup.req, rRelayDup.res);
+      assert.equal(rRelayDup.read().statusCode, 400);
+
+      const rRelayDel = mockReqRes({
+        method: "DELETE",
+        url: `${API_PREFIX}/provider`,
+        body: JSON.stringify({ id: "dsh-sub-relay" }),
+      });
+      await handler(rRelayDel.req, rRelayDel.res);
+      assert.equal(rRelayDel.read().statusCode, 200);
+
+      const rLoginBad = mockReqRes({
+        method: "POST",
+        url: `${API_PREFIX}/cli-login`,
+        body: JSON.stringify({ providerId: "codex-cli", extra: "nope" }),
+      });
+      await handler(rLoginBad.req, rLoginBad.res);
+      assert.equal(rLoginBad.read().statusCode, 400);
+
+      const rLoginBig = mockReqRes({
+        method: "POST",
+        url: `${API_PREFIX}/cli-login`,
+        body: JSON.stringify({ providerId: "codex-cli" }).padEnd(4097),
+      });
+      await handler(rLoginBig.req, rLoginBig.res);
+      assert.equal(rLoginBig.read().statusCode, 413);
+
+      const rLoginStatus = mockReqRes({
+        method: "POST",
+        url: `${API_PREFIX}/cli-login-status`,
+        body: "{}",
+      });
+      await handler(rLoginStatus.req, rLoginStatus.res);
+      assert.equal(rLoginStatus.read().statusCode, 200);
+      assert.equal(rLoginStatus.read().json.login.status, "idle");
+    } finally {
+      if (prevBackend === undefined) delete process.env.M3T_VAULT_BACKEND;
+      else process.env.M3T_VAULT_BACKEND = prevBackend;
+    }
+
+    // 9. 客户端 JS 语法合法
     const chk = runNode(["--check", "dsh/lib/client.js"]);
     assert.equal(chk.status, 0, chk.stderr);
   } finally {
@@ -218,7 +314,7 @@ test("DSH apply(ctx) never reads ctx.connection without inject (Cordis v4 strict
       },
     };
     applyDshPlugin(strictCtx);
-    assert.equal(routes.length, 7);
+    assert.equal(routes.length, 12);
     assert.ok(routes.every(r => r.auth === "required"));
   } finally {
     if (prevDir === undefined) delete process.env.M3T_DSH_DATA_DIR;

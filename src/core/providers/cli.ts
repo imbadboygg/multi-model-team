@@ -1,6 +1,6 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import type { EffortLevel, SandboxMode } from "../../shared/types.js";
 import { effortSchema, modelSchema } from "../config.js";
 import { runSubprocess, systemProgram } from "../runner.js";
@@ -180,7 +180,7 @@ export async function codex(call: CodexCall): Promise<Outcome> {
       minimalEnv: true,
       env: cliEnv(call.dataDir, ["CODEX_API_KEY", "OPENAI_API_KEY"], {
         M3T_DEPTH: String(nextDepth), M3T_CHILD: "1",
-        ...(process.env.CODEX_HOME && { CODEX_HOME: process.env.CODEX_HOME }),
+        ...(process.env.CODEX_HOME?.trim() && { CODEX_HOME: resolve(process.env.CODEX_HOME.trim()) }),
       }),
     });
     const sessionId = extractCodexSessionId(result.stdout) ?? call.resumeSessionId;
@@ -264,11 +264,13 @@ export async function claude(call: ClaudeCall): Promise<Outcome> {
     ];
     if (health) args.push("--effort", "low", "--no-session-persistence");
     const deepseek = /^deepseek/i.test(call.model);
-    const keys = deepseek ? ["DEEPSEEK_API_KEY"] : ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"];
+    // B3 彻底修复：Claude Code 成员默认严格走官方会员订阅 OAuth（含 Windows/Linux .credentials.json 与 macOS 钥匙串），
+    // 绝不向 `claude -p` 自动注入按量付费的 ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN，杜绝按量 API 误扣费。
+    const keys = deepseek ? ["DEEPSEEK_API_KEY"] : [];
     const result = await runSubprocess({
       command, args, stdin: task, cwd, timeoutSec: remaining, signal, minimalEnv: true,
       env: cliEnv(call.dataDir, keys, {
-        ...(process.env.CLAUDE_CONFIG_DIR && { CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR }),
+        ...(process.env.CLAUDE_CONFIG_DIR?.trim() && { CLAUDE_CONFIG_DIR: resolve(process.env.CLAUDE_CONFIG_DIR.trim()) }),
       }),
     });
     if (result.aborted || result.timedOut) {
@@ -315,7 +317,10 @@ export async function gemini(call: GeminiCall): Promise<Outcome> {
     const result = await runSubprocess({
       command, args: ["-m", model, "--output-format", "json"], stdin: call.prompt,
       cwd: cwd ?? temp, timeoutSec, signal, minimalEnv: true,
-      env: cliEnv(call.dataDir, ["GEMINI_API_KEY"], { GEMINI_CLI_SYSTEM_SETTINGS_PATH: settings }),
+      env: cliEnv(call.dataDir, ["GEMINI_API_KEY"], {
+        GEMINI_CLI_SYSTEM_SETTINGS_PATH: settings,
+        ...(process.env.GEMINI_CLI_HOME?.trim() && { GEMINI_CLI_HOME: resolve(process.env.GEMINI_CLI_HOME.trim()) }),
+      }),
     });
     if (result.aborted || signal?.aborted) return fail("Gemini 请求已取消", true);
     if (result.timedOut) return fail("Gemini 请求超时", true);

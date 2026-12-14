@@ -1,6 +1,6 @@
 {
   "name": "multi-model-team",
-  "version": "3.1.0",
+  "version": "3.1.1",
   "description": "Antigravity MCP App plugin for flexible multi-AI collaboration (Codex, Claude, DeepSeek, Qwen, Kimi, GLM, Doubao, OpenRouter, Ollama & Clipboard).",
   "type": "module",
   "license": "MIT",

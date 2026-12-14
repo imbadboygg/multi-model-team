@@ -70,36 +70,60 @@ export function findGeminiExecutable(customPath?: string | null): string | null 
     ?? (process.platform === "win32" ? executable(bin + ".cmd") ?? executable(bin + ".exe") : null);
 }
 
-function cliStatus(dataDir: string) {
+export function findCliBinaries(dataDir: string) {
   const paths = localPaths(dataDir);
-  const home = homedir();
   return {
     codexPath: findCodexExecutable(paths.codexPath),
     claudePath: findClaudeExecutable(paths.claudePath),
     geminiPath: findGeminiExecutable(),
-    codexLoggedIn: existsSync(join(process.env.CODEX_HOME || join(home, ".codex"), "auth.json"))
-      || hasSecret(dataDir, "CODEX_API_KEY"),
-    claudeLoggedIn: existsSync(join(home, ".claude", ".credentials.json")) || existsSync(join(home, ".claude", "settings.json"))
-      || hasSecret(dataDir, "ANTHROPIC_API_KEY") || hasSecret(dataDir, "ANTHROPIC_AUTH_TOKEN"),
-    geminiLoggedIn: existsSync(join(home, ".gemini", "oauth_creds.json")) || hasSecret(dataDir, "GEMINI_API_KEY"),
   };
 }
 
-function readJson(...parts: string[]) {
-  try { return JSON.parse(readFileSync(join(homedir(), ...parts), "utf8").replace(/^\uFEFF/, "")); }
+export function resolveCodexConfigDir(env: NodeJS.ProcessEnv = process.env): string {
+  const custom = env.CODEX_HOME?.trim();
+  return custom ? resolve(custom) : join(homedir(), ".codex");
+}
+
+export function resolveClaudeConfigDir(env: NodeJS.ProcessEnv = process.env): string {
+  const custom = env.CLAUDE_CONFIG_DIR?.trim();
+  return custom ? resolve(custom) : join(homedir(), ".claude");
+}
+
+export function resolveGeminiConfigDir(env: NodeJS.ProcessEnv = process.env): string {
+  const customRoot = env.GEMINI_CLI_HOME?.trim();
+  return customRoot ? join(resolve(customRoot), ".gemini") : join(homedir(), ".gemini");
+}
+
+function cliStatus(dataDir: string) {
+  const codexDir = resolveCodexConfigDir();
+  const claudeDir = resolveClaudeConfigDir();
+  const geminiDir = resolveGeminiConfigDir();
+  return {
+    ...findCliBinaries(dataDir),
+    codexLoggedIn: existsSync(join(codexDir, "auth.json"))
+      || hasSecret(dataDir, "CODEX_API_KEY"),
+    // B3 修复：仅依据官方 Claude 订阅凭据文件判断订阅登录态，绝不把独立 ANTHROPIC_API_KEY 混同为 Claude 会员订阅
+    claudeLoggedIn: existsSync(join(claudeDir, ".credentials.json")),
+    geminiLoggedIn: existsSync(join(geminiDir, "oauth_creds.json"))
+      || hasSecret(dataDir, "GEMINI_API_KEY"),
+  };
+}
+
+function readJsonFile(filePath: string) {
+  try { return JSON.parse(readFileSync(filePath, "utf8").replace(/^\uFEFF/, "")); }
   catch { return null; }
 }
 
 const present = (v: unknown) => typeof v === "string" && !!v.trim();
 
 export function claudeUsesDeepSeek(): boolean {
-  const env = readJson(".claude", "settings.json")?.env;
+  const env = readJsonFile(join(resolveClaudeConfigDir(), "settings.json"))?.env;
   return present(env?.ANTHROPIC_BASE_URL) && /deepseek/i.test(env.ANTHROPIC_BASE_URL) &&
     (present(env.ANTHROPIC_AUTH_TOKEN) || present(env.ANTHROPIC_API_KEY) || present(env.DEEPSEEK_API_KEY));
 }
 
 export function readCodexCachedModels(): string[] {
-  const models = readJson(".codex", "models_cache.json")?.models;
+  const models = readJsonFile(join(resolveCodexConfigDir(), "models_cache.json"))?.models;
   const slugs = new Set<string>();
   if (Array.isArray(models)) for (const model of models) {
     const slug = modelSchema.safeParse(model?.slug);
@@ -159,11 +183,12 @@ export function probeEnvironment(
           : result("degraded", "尚未确认 Gemini 登录状态", "运行 gemini 登录");
       case "claude-cli":
         if (!claudePath) return result("missing", "未找到 Claude CLI", "安装 Claude 或设置 M3T_CLAUDE_PATH");
-        if (/^deepseek/i.test(m.model) && !usesDeepSeek) {
-          return result("missing", "Claude 未配置 DeepSeek", "请检查 Claude 的 DeepSeek 地址和凭据");
+        if (/^deepseek/i.test(m.model)) {
+          return usesDeepSeek ? result("ready", "Claude 已配置 DeepSeek")
+            : result("missing", "Claude 未配置 DeepSeek", "请检查 Claude 的 DeepSeek 地址和凭据");
         }
-        return claudeLoggedIn ? result("ready", usesDeepSeek ? "Claude 已配置 DeepSeek" : "已发现 Claude CLI")
-          : result("degraded", "尚未确认 Claude 登录状态", "运行 claude login");
+        return claudeLoggedIn ? result("ready", "已发现 Claude CLI 和本地登录信息")
+          : result("degraded", "尚未确认 Claude 登录状态", "运行 claude auth login");
       case "clipboard":
         return result("degraded", "需手动转交提问包");
       default:
@@ -211,8 +236,11 @@ export async function discoverLocalSubscriptions(
   const cliSubscriptions = providers.flatMap(p => {
     if (p.adapter !== "codex-cli" && p.adapter !== "claude-cli" && p.adapter !== "gemini-cli") return [];
     const [detectedPath, loggedIn] = paths[p.adapter];
+    const alreadyInMembers = p.id === "claude-code"
+      ? config.members.some(m => m.providerId === "claude-code" && !/^deepseek/i.test(m.model))
+      : members.has(p.id);
     return [{ providerId: p.id, label: p.label, installed: !!detectedPath, loggedIn, detectedPath,
-      loginCommand: p.loginCommand!, alreadyInMembers: members.has(p.id) }];
+      loginCommand: p.loginCommand!, alreadyInMembers }];
   });
   const configuredCodingPlans = providers.flatMap(p => p.category === "subscription" && p.credentialEnv
     ? [{ providerId: p.id, label: p.label, credentialEnv: p.credentialEnv,

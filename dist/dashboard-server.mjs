@@ -132,8 +132,8 @@ function redactSecrets(text, extraKeys = []) {
 }
 
 // src/codex/dashboard-server.ts
-import { createHash as createHash2, randomBytes as randomBytes2, timingSafeEqual } from "node:crypto";
-import { spawn as spawn2 } from "node:child_process";
+import { createHash as createHash3, randomBytes as randomBytes2, timingSafeEqual } from "node:crypto";
+import { spawn as spawn3 } from "node:child_process";
 import { existsSync as existsSync4, readFileSync as readFileSync7, rmSync as rmSync6 } from "node:fs";
 import { createServer } from "node:http";
 import { dirname as dirname3, join as join8 } from "node:path";
@@ -4180,6 +4180,18 @@ var coerce = {
 };
 var NEVER = INVALID;
 
+// src/core/cli-login.ts
+import { spawn as spawn2 } from "node:child_process";
+import { homedir as homedir3 } from "node:os";
+import { isAbsolute, resolve as resolve4 } from "node:path";
+import { StringDecoder } from "node:string_decoder";
+import { stripVTControlCharacters } from "node:util";
+
+// src/core/envprobe.ts
+import { accessSync, constants, existsSync as existsSync2, readdirSync, readFileSync as readFileSync5, statSync as statSync2 } from "node:fs";
+import { homedir as homedir2 } from "node:os";
+import { delimiter, join as join6, resolve as resolve3 } from "node:path";
+
 // src/core/config.ts
 import { createHash, randomUUID as randomUUID2 } from "node:crypto";
 import { readFileSync as readFileSync2, renameSync as renameSync2, rmSync as rmSync3, writeFileSync as writeFileSync2 } from "node:fs";
@@ -4339,7 +4351,10 @@ function writePrivateAtomic(file, content) {
 }
 
 // src/core/providers/catalog.ts
-function api(id, label2, labelEn, category, baseUrl, credentialEnv, defaultModel, modelSuggestions) {
+var geminiKeys = "https://aistudio.google.com/apikey";
+var zhipuKeys = "https://bigmodel.cn/usercenter/proj-mgmt/apikeys";
+var arkKeys = "https://console.volcengine.com/ark/region:ark+cn-beijing/apiKey";
+function api(id, label2, labelEn, category, baseUrl, credentialEnv, defaultModel, modelSuggestions, keyConsoleUrl) {
   return {
     id,
     label: label2,
@@ -4350,6 +4365,7 @@ function api(id, label2, labelEn, category, baseUrl, credentialEnv, defaultModel
     billingKind: category === "subscription" ? "subscription" : category === "local" ? "free" : "api",
     baseUrl,
     ...credentialEnv ? { credentialEnv } : { apiKeyRequired: false },
+    ...keyConsoleUrl && { keyConsoleUrl },
     defaultModel,
     modelSuggestions,
     capabilities: ["chat", "review"]
@@ -4378,7 +4394,7 @@ var BUILTIN_PROVIDERS = [
     category: "cli",
     source: "builtin",
     billingKind: "subscription",
-    loginCommand: "claude login",
+    loginCommand: "claude auth login",
     badge: "Claude \u8BA2\u9605",
     adapter: "claude-cli",
     capabilities: ["chat", "read-dir"],
@@ -4395,6 +4411,7 @@ var BUILTIN_PROVIDERS = [
     loginCommand: "gemini",
     adapter: "gemini-cli",
     capabilities: ["chat", "read-dir"],
+    keyConsoleUrl: geminiKeys,
     defaultModel: "gemini-2.5-pro",
     modelSuggestions: ["gemini-2.5-pro", "gemini-2.5-flash"]
   },
@@ -4407,7 +4424,8 @@ var BUILTIN_PROVIDERS = [
       "https://open.bigmodel.cn/api/coding/paas/v4",
       "ZHIPU_CODING_API_KEY",
       "glm-4.7",
-      ["glm-4.7", "glm-4.6", "glm-4.5"]
+      ["glm-4.7", "glm-4.6", "glm-4.5"],
+      zhipuKeys
     ),
     docsUrl: "https://docs.bigmodel.cn/cn/coding-plan/overview"
   },
@@ -4420,7 +4438,8 @@ var BUILTIN_PROVIDERS = [
       "https://coding.dashscope.aliyuncs.com/v1",
       "DASHSCOPE_CODING_API_KEY",
       "qwen3-coder-plus",
-      ["qwen3-coder-plus", "qwen3.5-plus", "kimi-k2.5", "glm-4.7"]
+      ["qwen3-coder-plus", "qwen3.5-plus", "kimi-k2.5", "glm-4.7"],
+      "https://bailian.console.aliyun.com/?tab=coding-plan"
     ),
     docsUrl: "https://help.aliyun.com/zh/model-studio/coding-plan"
   },
@@ -4433,7 +4452,8 @@ var BUILTIN_PROVIDERS = [
       "https://ark.cn-beijing.volces.com/api/coding/v3",
       "ARK_CODING_API_KEY",
       "doubao-seed-code-preview",
-      ["doubao-seed-code-preview", "deepseek-v3.2", "kimi-k2.5"]
+      ["doubao-seed-code-preview", "deepseek-v3.2", "kimi-k2.5"],
+      arkKeys
     ),
     docsUrl: "https://www.volcengine.com/docs/82379"
   },
@@ -4446,7 +4466,8 @@ var BUILTIN_PROVIDERS = [
       "https://api.kimi.com/coding/v1",
       "MOONSHOT_CODING_API_KEY",
       "kimi-for-coding",
-      ["kimi-for-coding", "kimi-k2.5"]
+      ["kimi-for-coding", "kimi-k2.5"],
+      "https://www.kimi.com/code"
     ),
     docsUrl: "https://www.kimi.com/coding"
   },
@@ -4458,7 +4479,8 @@ var BUILTIN_PROVIDERS = [
     "https://api.deepseek.com",
     "DEEPSEEK_API_KEY",
     "deepseek-flash",
-    ["deepseek-flash", "deepseek-v4-pro", "deepseek-chat", "deepseek-reasoner"]
+    ["deepseek-flash", "deepseek-v4-pro", "deepseek-chat", "deepseek-reasoner"],
+    "https://platform.deepseek.com/api_keys"
   ),
   api(
     "qwen",
@@ -4468,7 +4490,8 @@ var BUILTIN_PROVIDERS = [
     "https://dashscope.aliyuncs.com/compatible-mode/v1",
     "DASHSCOPE_API_KEY",
     "qwen-plus",
-    ["qwen-max", "qwen-plus", "qwen3-coder-plus"]
+    ["qwen-max", "qwen-plus", "qwen3-coder-plus"],
+    "https://bailian.console.aliyun.com/?tab=model#/api-key"
   ),
   api(
     "kimi",
@@ -4478,7 +4501,8 @@ var BUILTIN_PROVIDERS = [
     "https://api.moonshot.cn/v1",
     "MOONSHOT_API_KEY",
     "kimi-k2-0905-preview",
-    ["kimi-k2-0905-preview", "moonshot-v1-128k"]
+    ["kimi-k2-0905-preview", "moonshot-v1-128k"],
+    "https://platform.moonshot.cn/console/api-keys"
   ),
   api(
     "zhipu",
@@ -4488,7 +4512,8 @@ var BUILTIN_PROVIDERS = [
     "https://open.bigmodel.cn/api/paas/v4",
     "ZHIPUAI_API_KEY",
     "glm-4.5",
-    ["glm-4.5", "glm-4.5-air"]
+    ["glm-4.5", "glm-4.5-air"],
+    zhipuKeys
   ),
   api(
     "doubao",
@@ -4498,7 +4523,8 @@ var BUILTIN_PROVIDERS = [
     "https://ark.cn-beijing.volces.com/api/v3",
     "ARK_API_KEY",
     "doubao-seed-1-6-250615",
-    ["doubao-seed-1-6-250615", "doubao-1-5-pro-32k-250115"]
+    ["doubao-seed-1-6-250615", "doubao-1-5-pro-32k-250115"],
+    arkKeys
   ),
   api(
     "siliconflow",
@@ -4508,7 +4534,8 @@ var BUILTIN_PROVIDERS = [
     "https://api.siliconflow.cn/v1",
     "SILICONFLOW_API_KEY",
     "deepseek-ai/DeepSeek-V3",
-    ["deepseek-ai/DeepSeek-V3", "Qwen/Qwen3-Coder-480B-A35B-Instruct"]
+    ["deepseek-ai/DeepSeek-V3", "Qwen/Qwen3-Coder-480B-A35B-Instruct"],
+    "https://cloud.siliconflow.cn/account/ak"
   ),
   { ...api(
     "openai",
@@ -4518,18 +4545,23 @@ var BUILTIN_PROVIDERS = [
     "https://api.openai.com/v1",
     "OPENAI_API_KEY",
     "gpt-4.1",
-    ["gpt-4.1", "o3", "o4-mini"]
+    ["gpt-4.1", "o3", "o4-mini"],
+    "https://platform.openai.com/api-keys"
   ), supportsEffort: true },
-  { ...api(
-    "anthropic",
-    "Anthropic",
-    "Anthropic",
-    "cloud-global",
-    "https://api.anthropic.com",
-    "ANTHROPIC_API_KEY",
-    "claude-sonnet-4-5",
-    ["claude-sonnet-4-5", "claude-opus-4-1"]
-  ), adapter: "anthropic-messages" },
+  {
+    ...api(
+      "anthropic",
+      "Anthropic",
+      "Anthropic",
+      "cloud-global",
+      "https://api.anthropic.com",
+      "ANTHROPIC_API_KEY",
+      "claude-sonnet-4-5",
+      ["claude-sonnet-4-5", "claude-opus-4-1"],
+      "https://console.anthropic.com/settings/keys"
+    ),
+    adapter: "anthropic-messages"
+  },
   api(
     "openrouter",
     "OpenRouter",
@@ -4538,7 +4570,8 @@ var BUILTIN_PROVIDERS = [
     "https://openrouter.ai/api/v1",
     "OPENROUTER_API_KEY",
     "anthropic/claude-sonnet-4.5",
-    ["anthropic/claude-sonnet-4.5", "openai/gpt-4.1", "deepseek/deepseek-r1"]
+    ["anthropic/claude-sonnet-4.5", "openai/gpt-4.1", "deepseek/deepseek-r1"],
+    "https://openrouter.ai/keys"
   ),
   api(
     "gemini-api",
@@ -4548,7 +4581,8 @@ var BUILTIN_PROVIDERS = [
     "https://generativelanguage.googleapis.com/v1beta/openai",
     "GEMINI_API_KEY",
     "gemini-2.5-pro",
-    ["gemini-2.5-pro", "gemini-2.5-flash"]
+    ["gemini-2.5-pro", "gemini-2.5-flash"],
+    geminiKeys
   ),
   api(
     "ollama",
@@ -5018,14 +5052,9 @@ function applyTeamPreset(dataDir, presetId, expectedRevision) {
   return updateDisk(dataDir, expectedRevision, (disk) => buildPresetConfig(presetId, disk.ui, disk.security));
 }
 
-// src/core/envprobe.ts
-import { accessSync, constants, existsSync as existsSync2, readdirSync, readFileSync as readFileSync5, statSync as statSync2 } from "node:fs";
-import { homedir as homedir2 } from "node:os";
-import { delimiter, join as join6, resolve as resolve3 } from "node:path";
-
 // src/core/secrets.ts
 import { spawnSync } from "node:child_process";
-import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash as createHash2, randomBytes } from "node:crypto";
 import { readFileSync as readFileSync3 } from "node:fs";
 import { join as join4, resolve as resolve2 } from "node:path";
 
@@ -5073,7 +5102,7 @@ function killTree(pid, fallback) {
     const killer = spawn(
       systemProgram("taskkill.exe"),
       ["/T", "/F", "/PID", String(pid)],
-      { windowsHide: true, shell: false, stdio: "ignore" }
+      { windowsHide: true, shell: false, stdio: "ignore", env: buildMinimalEnv() }
     );
     killer.once("error", fallback);
     killer.once("exit", (code) => {
@@ -5091,7 +5120,7 @@ async function runSubprocess(opts) {
   const baseEnv = opts.minimalEnv ? buildMinimalEnv() : { ...process.env };
   const env = { ...baseEnv, ...opts.env, ...opts.minimalEnv ? {} : { PYTHONIOENCODING: "utf-8" } };
   const { command, args, windowsVerbatimArguments } = invocation(opts.command, opts.args, env);
-  return new Promise((resolve4) => {
+  return new Promise((resolve6) => {
     let stdout = "", stderr = "", timedOut = false, aborted = false;
     const start = () => spawn(command, args, {
       cwd: opts.cwd,
@@ -5106,7 +5135,7 @@ async function runSubprocess(opts) {
     try {
       child = start();
     } catch (error) {
-      resolve4({ stdout, stderr: String(error), exitCode: 1, timedOut, durationMs: Math.round(performance.now() - started) });
+      resolve6({ stdout, stderr: String(error), exitCode: 1, timedOut, durationMs: Math.round(performance.now() - started) });
       return;
     }
     const terminate = () => {
@@ -5137,7 +5166,7 @@ async function runSubprocess(opts) {
     child.once("close", (code) => {
       clearTimeout(timer);
       opts.signal?.removeEventListener("abort", onAbort);
-      resolve4({
+      resolve6({
         stdout,
         stderr,
         exitCode: timedOut ? 124 : aborted ? 130 : code ?? 1,
@@ -5213,8 +5242,8 @@ function fileKey(dir, create) {
   if (key.length !== 32) throw new Error("Invalid vault key");
   return key;
 }
-function decrypt(dir, file) {
-  const envelope = JSON.parse(readFileSync3(file, "utf8"));
+function decrypt(dir, serialized) {
+  const envelope = JSON.parse(serialized);
   const { version, backend: kind, wrappedKey, iv, tag, ciphertext, updatedAt } = envelope;
   if (version !== 1 || kind !== backend() || typeof updatedAt !== "string") throw new Error("Invalid vault");
   const key = kind === "windows-dpapi" ? dpapi("Unprotect", decode(wrappedKey)) : fileKey(dir, false);
@@ -5243,15 +5272,18 @@ function readVault(dataDir) {
   const stamp = [backend(), stat.mtimeMs, stat.size, stat.ino, stat.ctimeMs];
   if (backend() === "file-aes-gcm-0600") {
     checkedPath(join4(dir, "runtime"), "directory", true);
-    const key = checkedPath(join4(dir, "runtime", "vault.key"), "file", true);
+    const keyFile = join4(dir, "runtime", "vault.key");
+    const key = checkedPath(keyFile, "file", true);
     if (!key) throw new Error("Missing vault key");
-    stamp.push(key.ino, key.mtimeMs, key.ctimeMs, key.size);
+    const keyHash = createHash2("sha256").update(readFileSync3(keyFile)).digest("hex");
+    stamp.push(key.ino, key.mtimeMs, key.ctimeMs, key.size, keyHash);
   }
-  const id = stamp.join(":");
+  const serialized = readFileSync3(file, "utf8");
+  const id = stamp.join(":") + ":" + serialized;
   let entry = cache.get(dir);
   if (entry?.stamp !== id) {
     try {
-      entry = { stamp: id, values: decrypt(dir, file) };
+      entry = { stamp: id, values: decrypt(dir, serialized) };
       cache.set(dir, entry);
     } catch {
       cache.delete(dir);
@@ -5437,6 +5469,10 @@ function mapOpenAiReasoningEffort(effort) {
 }
 
 // src/core/providers/http.ts
+var RESERVED_RELAY_ENVS = /* @__PURE__ */ new Set([
+  ...SENSITIVE_ENV_VARS.map((v) => v.toUpperCase()),
+  ...BUILTIN_PROVIDERS.map((p) => p.credentialEnv?.toUpperCase()).filter((v) => !!v)
+]);
 function textContent(content) {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
@@ -5481,6 +5517,9 @@ async function chat(opts) {
   const fail = (message, timeout2 = false) => failure(p.id, model, message, timeout2);
   if (signal?.aborted) return fail("API \u8BF7\u6C42\u5DF2\u53D6\u6D88", true);
   if (!p.baseUrl || !["openai-chat", "anthropic-messages"].includes(p.adapter)) return fail("\u65E0\u6548\u7684 API \u914D\u7F6E");
+  if (p.source === "local" && p.credentialEnv && RESERVED_RELAY_ENVS.has(p.credentialEnv.trim().toUpperCase())) {
+    return fail("\u81EA\u5B9A\u4E49\u4E2D\u8F6C\u7981\u6B62\u8BFB\u53D6\u5185\u7F6E\u5382\u5546\u6216 CLI \u4E13\u5C5E\u51ED\u636E");
+  }
   const key = p.credentialEnv ? opts.dataDir ? resolveSecret(opts.dataDir, p.credentialEnv) : credentialValue(p.credentialEnv) : void 0;
   if (!key && p.apiKeyRequired !== false) return fail("\u8BF7\u8BBE\u7F6E " + p.credentialEnv);
   const anthropic = p.adapter === "anthropic-messages";
@@ -5586,32 +5625,52 @@ function findGeminiExecutable(customPath) {
   const bin = join6(homedir2(), ".local", "bin", "gemini");
   return executable(customPath) ?? executable(process.env.M3T_GEMINI_PATH) ?? executable(process.env.GEMINI_BIN) ?? onPath("gemini") ?? executable(bin) ?? (process.platform === "win32" ? executable(bin + ".cmd") ?? executable(bin + ".exe") : null);
 }
-function cliStatus(dataDir) {
+function findCliBinaries(dataDir) {
   const paths = localPaths(dataDir);
-  const home = homedir2();
   return {
     codexPath: findCodexExecutable(paths.codexPath),
     claudePath: findClaudeExecutable(paths.claudePath),
-    geminiPath: findGeminiExecutable(),
-    codexLoggedIn: existsSync2(join6(process.env.CODEX_HOME || join6(home, ".codex"), "auth.json")) || hasSecret(dataDir, "CODEX_API_KEY"),
-    claudeLoggedIn: existsSync2(join6(home, ".claude", ".credentials.json")) || existsSync2(join6(home, ".claude", "settings.json")) || hasSecret(dataDir, "ANTHROPIC_API_KEY") || hasSecret(dataDir, "ANTHROPIC_AUTH_TOKEN"),
-    geminiLoggedIn: existsSync2(join6(home, ".gemini", "oauth_creds.json")) || hasSecret(dataDir, "GEMINI_API_KEY")
+    geminiPath: findGeminiExecutable()
   };
 }
-function readJson(...parts) {
+function resolveCodexConfigDir(env = process.env) {
+  const custom2 = env.CODEX_HOME?.trim();
+  return custom2 ? resolve3(custom2) : join6(homedir2(), ".codex");
+}
+function resolveClaudeConfigDir(env = process.env) {
+  const custom2 = env.CLAUDE_CONFIG_DIR?.trim();
+  return custom2 ? resolve3(custom2) : join6(homedir2(), ".claude");
+}
+function resolveGeminiConfigDir(env = process.env) {
+  const customRoot = env.GEMINI_CLI_HOME?.trim();
+  return customRoot ? join6(resolve3(customRoot), ".gemini") : join6(homedir2(), ".gemini");
+}
+function cliStatus(dataDir) {
+  const codexDir = resolveCodexConfigDir();
+  const claudeDir = resolveClaudeConfigDir();
+  const geminiDir = resolveGeminiConfigDir();
+  return {
+    ...findCliBinaries(dataDir),
+    codexLoggedIn: existsSync2(join6(codexDir, "auth.json")) || hasSecret(dataDir, "CODEX_API_KEY"),
+    // B3 修复：仅依据官方 Claude 订阅凭据文件判断订阅登录态，绝不把独立 ANTHROPIC_API_KEY 混同为 Claude 会员订阅
+    claudeLoggedIn: existsSync2(join6(claudeDir, ".credentials.json")),
+    geminiLoggedIn: existsSync2(join6(geminiDir, "oauth_creds.json")) || hasSecret(dataDir, "GEMINI_API_KEY")
+  };
+}
+function readJsonFile(filePath) {
   try {
-    return JSON.parse(readFileSync5(join6(homedir2(), ...parts), "utf8").replace(/^\uFEFF/, ""));
+    return JSON.parse(readFileSync5(filePath, "utf8").replace(/^\uFEFF/, ""));
   } catch {
     return null;
   }
 }
 var present = (v) => typeof v === "string" && !!v.trim();
 function claudeUsesDeepSeek() {
-  const env = readJson(".claude", "settings.json")?.env;
+  const env = readJsonFile(join6(resolveClaudeConfigDir(), "settings.json"))?.env;
   return present(env?.ANTHROPIC_BASE_URL) && /deepseek/i.test(env.ANTHROPIC_BASE_URL) && (present(env.ANTHROPIC_AUTH_TOKEN) || present(env.ANTHROPIC_API_KEY) || present(env.DEEPSEEK_API_KEY));
 }
 function readCodexCachedModels() {
-  const models = readJson(".codex", "models_cache.json")?.models;
+  const models = readJsonFile(join6(resolveCodexConfigDir(), "models_cache.json"))?.models;
   const slugs = /* @__PURE__ */ new Set();
   if (Array.isArray(models)) for (const model of models) {
     const slug = modelSchema.safeParse(model?.slug);
@@ -5674,10 +5733,10 @@ function probeEnvironment(config, dataDir, providers = loadProviderCatalog(dataD
         return geminiLoggedIn ? result("ready", "\u5DF2\u53D1\u73B0 Gemini CLI \u548C\u672C\u5730\u767B\u5F55\u4FE1\u606F") : result("degraded", "\u5C1A\u672A\u786E\u8BA4 Gemini \u767B\u5F55\u72B6\u6001", "\u8FD0\u884C gemini \u767B\u5F55");
       case "claude-cli":
         if (!claudePath) return result("missing", "\u672A\u627E\u5230 Claude CLI", "\u5B89\u88C5 Claude \u6216\u8BBE\u7F6E M3T_CLAUDE_PATH");
-        if (/^deepseek/i.test(m.model) && !usesDeepSeek) {
-          return result("missing", "Claude \u672A\u914D\u7F6E DeepSeek", "\u8BF7\u68C0\u67E5 Claude \u7684 DeepSeek \u5730\u5740\u548C\u51ED\u636E");
+        if (/^deepseek/i.test(m.model)) {
+          return usesDeepSeek ? result("ready", "Claude \u5DF2\u914D\u7F6E DeepSeek") : result("missing", "Claude \u672A\u914D\u7F6E DeepSeek", "\u8BF7\u68C0\u67E5 Claude \u7684 DeepSeek \u5730\u5740\u548C\u51ED\u636E");
         }
-        return claudeLoggedIn ? result("ready", usesDeepSeek ? "Claude \u5DF2\u914D\u7F6E DeepSeek" : "\u5DF2\u53D1\u73B0 Claude CLI") : result("degraded", "\u5C1A\u672A\u786E\u8BA4 Claude \u767B\u5F55\u72B6\u6001", "\u8FD0\u884C claude login");
+        return claudeLoggedIn ? result("ready", "\u5DF2\u53D1\u73B0 Claude CLI \u548C\u672C\u5730\u767B\u5F55\u4FE1\u606F") : result("degraded", "\u5C1A\u672A\u786E\u8BA4 Claude \u767B\u5F55\u72B6\u6001", "\u8FD0\u884C claude auth login");
       case "clipboard":
         return result("degraded", "\u9700\u624B\u52A8\u8F6C\u4EA4\u63D0\u95EE\u5305");
       default:
@@ -5734,6 +5793,7 @@ async function discoverLocalSubscriptions(dataDir, config, providers = loadProvi
   const cliSubscriptions = providers.flatMap((p) => {
     if (p.adapter !== "codex-cli" && p.adapter !== "claude-cli" && p.adapter !== "gemini-cli") return [];
     const [detectedPath, loggedIn] = paths[p.adapter];
+    const alreadyInMembers = p.id === "claude-code" ? config.members.some((m) => m.providerId === "claude-code" && !/^deepseek/i.test(m.model)) : members.has(p.id);
     return [{
       providerId: p.id,
       label: p.label,
@@ -5741,7 +5801,7 @@ async function discoverLocalSubscriptions(dataDir, config, providers = loadProvi
       loggedIn,
       detectedPath,
       loginCommand: p.loginCommand,
-      alreadyInMembers: members.has(p.id)
+      alreadyInMembers
     }];
   });
   const configuredCodingPlans = providers.flatMap((p) => p.category === "subscription" && p.credentialEnv ? [{
@@ -5775,13 +5835,192 @@ async function discoverLocalSubscriptions(dataDir, config, providers = loadProvi
   return { scannedAt: (/* @__PURE__ */ new Date()).toISOString(), cliSubscriptions, localServices, configuredCodingPlans };
 }
 
+// src/core/cli-login.ts
+var cliLoginProvider = external_exports.enum(["codex-cli", "claude-code", "gemini-cli"]);
+var CliLoginBusyError = class extends Error {
+};
+var authHosts = /* @__PURE__ */ new Set([
+  "auth.openai.com",
+  "chatgpt.com",
+  "claude.ai",
+  "claude.com",
+  "platform.claude.com",
+  "console.anthropic.com",
+  "accounts.google.com"
+]);
+var terminalMessage = "\u5DF2\u5728\u72EC\u7ACB\u7EC8\u7AEF\u6253\u5F00 Gemini CLI\uFF0C\u8BF7\u5728\u7EC8\u7AEF\u5185\u8F93\u5165 /auth \u767B\u5F55\uFF08\u4E2A\u4EBA\u8D26\u53F7\u66F4\u63A8\u8350\u76F4\u63A5\u914D\u7F6E GEMINI_API_KEY\uFF09\u3002";
+var launchError = "\u65E0\u6CD5\u542F\u52A8\u767B\u5F55\uFF0C\u8BF7\u68C0\u67E5\u5B98\u65B9 CLI \u662F\u5426\u5DF2\u5B89\u88C5\u5E76\u53EF\u8FD0\u884C\u3002";
+var windows2 = process.platform === "win32";
+function verificationUrl(output2, atLimit, ended = false) {
+  const clean = stripVTControlCharacters(output2);
+  const lastNl = clean.lastIndexOf("\n");
+  const text = ended && !atLimit ? clean : lastNl >= 0 ? clean.slice(0, lastNl + 1) : "";
+  if (!text) return void 0;
+  for (const match of text.matchAll(/(?:^|[\s(<"'])(https:\/\/[^\s<>"']+)/g)) {
+    if (atLimit && match.index + match[0].length === text.length) continue;
+    const candidate = match[1].replace(/[).,]+$/, "");
+    if (!/^https:\/\/[a-z0-9.-]+\//i.test(candidate) || /[\\#\x00-\x1f]/.test(candidate)) continue;
+    try {
+      const url = new URL(candidate);
+      if (url.protocol !== "https:" || !authHosts.has(url.hostname) || url.username || url.password || url.port) continue;
+      if (!/\/(?:oauth2?|auth|authorize|login|signin|activate|verify|device(?:auth)?)(?:\/|$)/i.test(url.pathname)) continue;
+      if ([...url.searchParams].some(([k, v]) => /^code$/i.test(k) ? v !== "true" : /^(?:code_verifier|password|.*token|.*secret|(?:api[_-]?)?key)$/i.test(k))) continue;
+      if (safeSetting(candidate) && safeSetting(decodeURIComponent(candidate))) return candidate;
+    } catch {
+    }
+  }
+}
+function captureOutput(child) {
+  let remaining = 16 * 1024;
+  const output2 = { stdout: "", stderr: "" };
+  const ended = { stdout: false, stderr: false };
+  for (const name of ["stdout", "stderr"]) {
+    const decoder = new StringDecoder("utf8");
+    child[name]?.on("data", (data) => {
+      if (!remaining) return;
+      const chunk = Buffer.isBuffer(data) ? data : Buffer.from(data);
+      output2[name] += decoder.write(chunk.subarray(0, remaining));
+      remaining = Math.max(0, remaining - chunk.length);
+    });
+    child[name]?.on("end", () => {
+      ended[name] = true;
+    });
+  }
+  return () => verificationUrl(output2.stdout, !remaining, ended.stdout) ?? verificationUrl(output2.stderr, !remaining, ended.stderr);
+}
+function launch(providerId2, bin, spawnFn) {
+  if (!isAbsolute(bin) || windows2 && /["%!\x00-\x1f^&|<>]/.test(bin)) throw new Error(launchError);
+  const env = buildMinimalEnv();
+  for (const key of ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "PATHEXT", "XDG_CONFIG_HOME", "TERM"]) {
+    if (process.env[key] !== void 0) env[key] = process.env[key];
+  }
+  if (windows2) env.COMSPEC = systemProgram("cmd.exe");
+  if (providerId2 === "codex-cli" && process.env.CODEX_HOME?.trim()) env.CODEX_HOME = resolve4(process.env.CODEX_HOME.trim());
+  if (providerId2 === "claude-code" && process.env.CLAUDE_CONFIG_DIR?.trim()) env.CLAUDE_CONFIG_DIR = resolve4(process.env.CLAUDE_CONFIG_DIR.trim());
+  const options = { shell: false, cwd: homedir3(), env, detached: !windows2 };
+  if (providerId2 === "gemini-cli") {
+    if (process.env.GEMINI_CLI_HOME?.trim()) env.GEMINI_CLI_HOME = resolve4(process.env.GEMINI_CLI_HOME.trim());
+    options.stdio = "ignore";
+    if (windows2) {
+      env.M3T_LOGIN_BIN = bin;
+      return spawnFn(
+        systemProgram("cmd.exe"),
+        ["/d", "/v:off", "/c", 'start "Gemini CLI Login" /wait "%M3T_LOGIN_BIN%"'],
+        { ...options, windowsVerbatimArguments: true, windowsHide: false }
+      );
+    }
+    if (process.platform === "darwin") return spawnFn("/usr/bin/open", ["-a", "Terminal", "--", bin], options);
+    return spawnFn("x-terminal-emulator", ["-e", bin], options);
+  }
+  options.stdio = ["ignore", "pipe", "pipe"];
+  options.windowsHide = true;
+  const args = providerId2 === "codex-cli" ? ["login"] : ["auth", "login"];
+  return windows2 && /\.(cmd|bat)$/i.test(bin) ? spawnFn(systemProgram("cmd.exe"), ["/d", "/c", bin, ...args], options) : spawnFn(bin, args, options);
+}
+function createCliLoginManager(dataDir, opts = {}) {
+  let status = { status: "idle", providerId: null, startedAt: null, finishedAt: null, message: "" };
+  let active;
+  let disposed = false;
+  const children = /* @__PURE__ */ new Set();
+  function getStatus() {
+    const url = active?.readUrl();
+    return url ? { ...status, verificationUrl: url } : { ...status };
+  }
+  function terminate(child) {
+    if (!children.delete(child)) return;
+    const kill = () => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+      }
+    };
+    if (child.pid && !opts.spawnFn) killTree(child.pid, kill);
+    else kill();
+  }
+  async function start(id) {
+    const parsed = cliLoginProvider.safeParse(id);
+    if (!parsed.success) throw new Error("\u4EC5\u652F\u6301\u5B98\u65B9 Codex\u3001Claude \u548C Gemini CLI \u767B\u5F55\u3002");
+    if (disposed) throw new Error("\u767B\u5F55\u7BA1\u7406\u5668\u5DF2\u5173\u95ED\u3002");
+    const providerId2 = parsed.data;
+    if (status.status === "running") {
+      if (status.providerId === providerId2) return getStatus();
+      throw new CliLoginBusyError("\u5176\u4ED6 CLI \u6B63\u5728\u767B\u5F55\uFF0C\u8BF7\u7B49\u5F85\u672C\u6B21\u767B\u5F55\u7ED3\u675F\u3002");
+    }
+    const terminal = providerId2 === "gemini-cli";
+    const attempt = {
+      status: "running",
+      providerId: providerId2,
+      startedAt: (/* @__PURE__ */ new Date()).toISOString(),
+      finishedAt: null,
+      message: terminal ? "\u6B63\u5728\u6253\u5F00 Gemini CLI\u2026" : providerId2 === "claude-code" ? "\u8BF7\u5728\u6D4F\u89C8\u5668\u4E2D\u5B8C\u6210\u767B\u5F55\u3002\u5982\u9700\u624B\u52A8\u7C98\u8D34\u6388\u6743\u7801\uFF0C\u8BF7\u5728\u7EC8\u7AEF\u8FD0\u884C claude auth login\u3002" : "\u8BF7\u5728\u6D4F\u89C8\u5668\u4E2D\u5B8C\u6210\u5B98\u65B9 CLI \u767B\u5F55\u3002"
+    };
+    status = attempt;
+    let child;
+    try {
+      const bins = (opts.findBinaries ?? findCliBinaries)(dataDir);
+      const bin = providerId2 === "codex-cli" ? bins.codexPath : terminal ? bins.geminiPath : bins.claudePath;
+      if (!bin) throw new Error(launchError);
+      child = launch(providerId2, bin, opts.spawnFn ?? spawn2);
+    } catch {
+      status = { ...attempt, status: "failed", finishedAt: (/* @__PURE__ */ new Date()).toISOString(), message: launchError };
+      return getStatus();
+    }
+    children.add(child);
+    return new Promise((resolve6) => {
+      const finish = (result, message) => {
+        const launcherFailed = attempt.status === "opened_terminal" && result === "failed";
+        if (status !== attempt || attempt.status !== "running" && !launcherFailed) return;
+        clearTimeout(timer);
+        active = void 0;
+        attempt.status = result;
+        attempt.finishedAt = (/* @__PURE__ */ new Date()).toISOString();
+        attempt.message = message;
+        resolve6(getStatus());
+      };
+      const timer = setTimeout(() => {
+        finish("failed", "\u767B\u5F55\u8D85\u65F6\uFF0C\u8BF7\u91CD\u8BD5\u3002");
+        terminate(child);
+      }, opts.timeoutMs ?? 18e4);
+      active = {
+        cancel: () => finish("failed", "\u9762\u677F\u5DF2\u5173\u95ED\uFF0C\u767B\u5F55\u5DF2\u53D6\u6D88\u3002"),
+        readUrl: terminal ? () => void 0 : captureOutput(child)
+      };
+      const onError = () => {
+        finish("failed", launchError);
+        terminate(child);
+      };
+      child.on("error", onError);
+      child.stdout?.on("error", onError);
+      child.stderr?.on("error", onError);
+      child.once("spawn", () => {
+        if (terminal) finish("opened_terminal", terminalMessage);
+        else resolve6(getStatus());
+      });
+      const onExit = (code) => {
+        children.delete(child);
+        if (code !== 0) finish("failed", "\u767B\u5F55\u5931\u8D25\uFF0C\u8BF7\u5728\u672C\u5730\u7EC8\u7AEF\u68C0\u67E5 CLI \u767B\u5F55\u72B6\u6001\u3002");
+        else if (terminal) finish("opened_terminal", terminalMessage);
+        else finish("succeeded", "\u767B\u5F55\u6210\u529F\u3002");
+      };
+      child.once("exit", onExit);
+      child.once("close", onExit);
+    });
+  }
+  function dispose() {
+    disposed = true;
+    active?.cancel();
+    for (const child of children) terminate(child);
+  }
+  return { start, getStatus, dispose };
+}
+
 // src/core/providers/engine.ts
 import { tmpdir as tmpdir2 } from "node:os";
 
 // src/core/providers/cli.ts
 import { existsSync as existsSync3, mkdtempSync, readFileSync as readFileSync6, rmSync as rmSync5, writeFileSync as writeFileSync4 } from "node:fs";
-import { homedir as homedir3, tmpdir } from "node:os";
-import { join as join7 } from "node:path";
+import { homedir as homedir4, tmpdir } from "node:os";
+import { join as join7, resolve as resolve5 } from "node:path";
 var validSession = /^[\w][\w.-]{0,127}$/;
 var childKeys = [
   "PATH",
@@ -5860,7 +6099,7 @@ function lastMessage(jsonl) {
 }
 function hasCodexSelfMcpConfig(env = process.env) {
   if (env.M3T_HOST?.trim().toLowerCase() !== "codex") return false;
-  const codexHome = env.CODEX_HOME?.trim() || join7(homedir3(), ".codex");
+  const codexHome = env.CODEX_HOME?.trim() || join7(homedir4(), ".codex");
   const configPath = join7(codexHome, "config.toml");
   if (!existsSync3(configPath)) return false;
   try {
@@ -5925,7 +6164,7 @@ async function codex(call) {
       env: cliEnv(call.dataDir, ["CODEX_API_KEY", "OPENAI_API_KEY"], {
         M3T_DEPTH: String(nextDepth),
         M3T_CHILD: "1",
-        ...process.env.CODEX_HOME && { CODEX_HOME: process.env.CODEX_HOME }
+        ...process.env.CODEX_HOME?.trim() && { CODEX_HOME: resolve5(process.env.CODEX_HOME.trim()) }
       })
     });
     const sessionId = extractCodexSessionId(result.stdout) ?? call.resumeSessionId;
@@ -6009,7 +6248,7 @@ async function claude(call) {
     ];
     if (health) args.push("--effort", "low", "--no-session-persistence");
     const deepseek = /^deepseek/i.test(call.model);
-    const keys = deepseek ? ["DEEPSEEK_API_KEY"] : ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"];
+    const keys = deepseek ? ["DEEPSEEK_API_KEY"] : [];
     const result = await runSubprocess({
       command,
       args,
@@ -6019,7 +6258,7 @@ async function claude(call) {
       signal,
       minimalEnv: true,
       env: cliEnv(call.dataDir, keys, {
-        ...process.env.CLAUDE_CONFIG_DIR && { CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR }
+        ...process.env.CLAUDE_CONFIG_DIR?.trim() && { CLAUDE_CONFIG_DIR: resolve5(process.env.CLAUDE_CONFIG_DIR.trim()) }
       })
     });
     if (result.aborted || result.timedOut) {
@@ -6061,7 +6300,10 @@ async function gemini(call) {
       timeoutSec,
       signal,
       minimalEnv: true,
-      env: cliEnv(call.dataDir, ["GEMINI_API_KEY"], { GEMINI_CLI_SYSTEM_SETTINGS_PATH: settings })
+      env: cliEnv(call.dataDir, ["GEMINI_API_KEY"], {
+        GEMINI_CLI_SYSTEM_SETTINGS_PATH: settings,
+        ...process.env.GEMINI_CLI_HOME?.trim() && { GEMINI_CLI_HOME: resolve5(process.env.GEMINI_CLI_HOME.trim()) }
+      })
     });
     if (result.aborted || signal?.aborted) return fail("Gemini \u8BF7\u6C42\u5DF2\u53D6\u6D88", true);
     if (result.timedOut) return fail("Gemini \u8BF7\u6C42\u8D85\u65F6", true);
@@ -6211,8 +6453,12 @@ async function runHealthCheck(config, dataDir, providers = loadProviderCatalog(d
 
 // src/codex/dashboard-server.ts
 var filename = fileURLToPath(import.meta.url);
+var DASHBOARD_VERSION = "3.1.1";
 var MAX_BODY_BYTES = 512 * 1024;
 var MAX_WRITE_BYTES = 16 * 1024;
+var MAX_LOGIN_BYTES = 4 * 1024;
+var loginInput = external_exports.object({ providerId: cliLoginProvider }).strict();
+var emptyInput = external_exports.object({}).strict();
 var secretName = external_exports.object({ envName: external_exports.string() }).strict();
 var secretInput = secretName.extend({ value: external_exports.string() });
 var providerId = external_exports.object({ id: external_exports.string() }).strict();
@@ -6231,8 +6477,8 @@ var ALLOWED_PANEL_TOOLS = /* @__PURE__ */ new Set([
   "app_clear_history"
 ]);
 function safeEqual(a, b) {
-  const ha = createHash2("sha256").update(a).digest();
-  const hb = createHash2("sha256").update(b).digest();
+  const ha = createHash3("sha256").update(a).digest();
+  const hb = createHash3("sha256").update(b).digest();
   return timingSafeEqual(ha, hb);
 }
 function parseCookies(header) {
@@ -6250,7 +6496,7 @@ async function readJsonBody(req, maxBytes = MAX_BODY_BYTES) {
     req.resume();
     throw new BodyTooLarge("\u8BF7\u6C42\u4F53\u8FC7\u5927");
   }
-  return new Promise((resolve4, reject) => {
+  return new Promise((resolve6, reject) => {
     const chunks = [];
     let size = 0;
     req.on("data", (chunk) => {
@@ -6265,7 +6511,7 @@ async function readJsonBody(req, maxBytes = MAX_BODY_BYTES) {
       if (size > maxBytes) return;
       const text = Buffer.concat(chunks).toString("utf8").trim();
       if (!text && maxBytes === MAX_BODY_BYTES) {
-        resolve4({});
+        resolve6({});
         return;
       }
       try {
@@ -6274,7 +6520,7 @@ async function readJsonBody(req, maxBytes = MAX_BODY_BYTES) {
           reject(new Error("JSON \u9876\u5C42\u5FC5\u987B\u662F\u5BF9\u8C61"));
           return;
         }
-        resolve4(parsed);
+        resolve6(parsed);
       } catch {
         reject(new Error("\u65E0\u6548\u7684 JSON \u8BF7\u6C42\u4F53"));
       }
@@ -6319,8 +6565,12 @@ function allowedHost(hostHeader, port) {
 function allowedOrigin(req) {
   return req.headers.origin === "http://" + req.headers.host && req.headers["x-m3t-request"] === "1";
 }
+var RESERVED_RELAY_ENVS2 = /* @__PURE__ */ new Set([
+  ...SENSITIVE_ENV_VARS.map((v) => v.toUpperCase()),
+  ...BUILTIN_PROVIDERS.map((p) => p.credentialEnv?.toUpperCase()).filter((v) => !!v)
+]);
 function saveSubscriptionRelay(dataDir, body) {
-  const { secretValue, ...entry } = body;
+  const { secretValue, createOnly, ...entry } = body;
   const fields = [
     "id",
     "label",
@@ -6333,21 +6583,73 @@ function saveSubscriptionRelay(dataDir, body) {
     "defaultModel",
     "modelSuggestions"
   ];
-  if (typeof entry.label !== "string" || Object.keys(entry).some((key) => !fields.includes(key))) {
+  if (typeof entry.label !== "string" || typeof entry.id !== "string" || createOnly !== void 0 && typeof createOnly !== "boolean" || Object.keys(entry).some((key) => !fields.includes(key))) {
     throw new Error("Invalid relay");
   }
+  const normalizedId = entry.id.trim().toLowerCase();
   if (secretValue !== void 0) {
     if (typeof entry.credentialEnv !== "string" || typeof secretValue !== "string") throw new Error("Invalid credential");
     validateSecret(entry.credentialEnv, secretValue);
     registerRuntimeSecret(secretValue);
     if (JSON.stringify(entry).includes(JSON.stringify(secretValue))) throw new Error("Credential in public fields");
   }
-  const provider = saveLocalProvider(dataDir, entry);
-  if (provider.credentialEnv && typeof secretValue === "string") setSecret(dataDir, provider.credentialEnv, secretValue);
-  return provider;
+  return withFileLock(join8(dataDir, "runtime", "relay.lock"), () => {
+    const existingCatalog = loadProviderCatalog(dataDir);
+    const existingRelay = existingCatalog.find((p) => p.source === "local" && p.id.toLowerCase() === normalizedId);
+    if (createOnly === true && existingRelay) {
+      throw new Error("Custom relay ID already exists");
+    }
+    if (typeof entry.credentialEnv === "string" && entry.credentialEnv.trim()) {
+      const envName = entry.credentialEnv.trim();
+      const envUpper = envName.toUpperCase();
+      if (RESERVED_RELAY_ENVS2.has(envUpper)) {
+        throw new Error("Custom relay cannot reuse a built-in provider or CLI credential env var");
+      }
+      if (existingCatalog.some((p) => p.source === "local" && p.id.toLowerCase() !== normalizedId && p.credentialEnv?.toUpperCase() === envUpper)) {
+        throw new Error("Custom relay credential env var is already used by another relay");
+      }
+      if (credentialValue(envName)) {
+        throw new Error("Custom relay cannot reuse an existing host environment variable");
+      }
+      const inVault = getSecretSource(dataDir, envName) === "vault";
+      if (!existingRelay && inVault) {
+        throw new Error("New custom relay cannot bind an existing vault credential");
+      }
+      if (existingRelay && typeof entry.baseUrl === "string" && existingRelay.baseUrl !== entry.baseUrl.trim() && existingRelay.credentialEnv?.toUpperCase() === envUpper && secretValue === void 0) {
+        throw new Error("Changing a custom relay endpoint requires providing a new credential");
+      }
+    }
+    let wroteSecret = false;
+    let hadVaultSecret = false;
+    let previousVaultSecret;
+    if (typeof entry.credentialEnv === "string" && typeof secretValue === "string") {
+      hadVaultSecret = getSecretSource(dataDir, entry.credentialEnv) === "vault";
+      if (hadVaultSecret) previousVaultSecret = resolveSecret(dataDir, entry.credentialEnv);
+      setSecret(dataDir, entry.credentialEnv, secretValue);
+      wroteSecret = true;
+    }
+    try {
+      return saveLocalProvider(dataDir, entry);
+    } catch (err) {
+      if (wroteSecret && typeof entry.credentialEnv === "string" && typeof secretValue === "string") {
+        try {
+          if (resolveSecret(dataDir, entry.credentialEnv) === secretValue) {
+            if (hadVaultSecret && previousVaultSecret !== void 0) {
+              setSecret(dataDir, entry.credentialEnv, previousVaultSecret);
+            } else {
+              deleteSecret(dataDir, entry.credentialEnv);
+            }
+          }
+        } catch {
+        }
+      }
+      throw err;
+    }
+  });
 }
 async function startDashboardServer(opts = {}) {
   const dataDir = resolveDataDir(opts.dataDir);
+  const cliLogin = createCliLoginManager(dataDir);
   const idleMs = opts.idleTimeoutMs ?? IDLE_TIMEOUT_MS;
   const adminToken = randomBytes2(32).toString("hex");
   const validBootstrapTokens = /* @__PURE__ */ new Map();
@@ -6454,8 +6756,21 @@ async function startDashboardServer(opts = {}) {
   const runtimeDir = join8(dataDir, "runtime");
   const runtimeFile = join8(runtimeDir, "dashboard.json");
   async function handleSubscriptionRequest(path, method, body) {
+    if (path === "/api/cli-login") {
+      const { providerId: providerId2 } = loginInput.parse(body);
+      const login = await cliLogin.start(providerId2);
+      lastHealthCheck = void 0;
+      return { ok: true, login, state: buildState() };
+    }
+    if (path === "/api/cli-login-status") {
+      emptyInput.parse(body);
+      const login = cliLogin.getStatus();
+      const state = buildState();
+      const discovery = await discoverLocalSubscriptions(dataDir, state.config, state.providers);
+      return { ok: true, login, state, discovery };
+    }
     if (path === "/api/discover") {
-      external_exports.object({}).strict().parse(body);
+      emptyInput.parse(body);
       const discovery = await discoverLocalSubscriptions(dataDir, loadConfig(dataDir), loadProviderCatalog(dataDir));
       return { ok: true, discovery };
     }
@@ -6494,7 +6809,7 @@ async function startDashboardServer(opts = {}) {
     const path = url.pathname;
     const method = (req.method ?? "GET").toUpperCase();
     if (method === "GET" && path === "/healthz") {
-      sendJson(res, 200, { ok: true, host: "codex-dashboard", pid: process.pid, version: "3.1.0" });
+      sendJson(res, 200, { ok: true, host: "codex-dashboard", pid: process.pid, version: DASHBOARD_VERSION });
       return;
     }
     if (method === "GET" && (path === "/" || path === "/index.html")) {
@@ -6591,7 +6906,9 @@ async function startDashboardServer(opts = {}) {
     }
     const write = (method === "POST" || method === "DELETE") && (path === "/api/secret" || path === "/api/provider");
     const discover = method === "POST" && path === "/api/discover";
-    if (write || discover || method === "POST" && path === "/api/tool") {
+    const login = method === "POST" && (path === "/api/cli-login" || path === "/api/cli-login-status");
+    const broker = write || discover || login;
+    if (broker || method === "POST" && path === "/api/tool") {
       if (!allowedOrigin(req)) {
         sendJson(res, 403, { error: "Forbidden origin" });
         return;
@@ -6604,25 +6921,26 @@ async function startDashboardServer(opts = {}) {
         sendJson(res, 401, { error: "\u672A\u8BA4\u8BC1\u4F1A\u8BDD\u6216\u4F1A\u8BDD\u8BC1\u660E\u65E0\u6548\uFF0C\u8BF7\u91CD\u65B0\u4ECE Codex \u6253\u5F00\u9762\u677F" });
         return;
       }
-      if ((write || discover) && !/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(req.headers["content-type"] ?? "")) {
+      if (broker && !/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(req.headers["content-type"] ?? "")) {
         sendJson(res, 415, { error: "Expected application/json" });
         return;
       }
       resetIdleTimer();
       let body;
       try {
-        body = await readJsonBody(req, write || discover ? MAX_WRITE_BYTES : MAX_BODY_BYTES);
+        body = await readJsonBody(req, login ? MAX_LOGIN_BYTES : broker ? MAX_WRITE_BYTES : MAX_BODY_BYTES);
       } catch (err) {
         sendJson(res, err instanceof BodyTooLarge ? 413 : 400, { error: "Invalid request body" });
         return;
       }
       getVaultBackendInfo(dataDir);
-      if (write || discover) {
+      if (broker) {
         try {
           const result2 = await handleSubscriptionRequest(path, method, body);
           sendJson(res, 200, redactStructured(result2));
-        } catch {
-          sendJson(res, 400, { error: "Invalid subscription request or unavailable storage" });
+        } catch (err) {
+          if (err instanceof CliLoginBusyError) sendJson(res, 409, { error: err.message });
+          else sendJson(res, 400, { error: "Invalid subscription request or unavailable storage" });
         }
         return;
       }
@@ -6643,6 +6961,7 @@ async function startDashboardServer(opts = {}) {
   const closeServer = async () => {
     if (closed) return;
     closed = true;
+    cliLogin.dispose();
     if (idleTimer) clearTimeout(idleTimer);
     if (opts.writeRuntimeFile) {
       try {
@@ -6653,14 +6972,14 @@ async function startDashboardServer(opts = {}) {
       } catch {
       }
     }
-    await new Promise((resolve4) => {
-      server.close(() => resolve4());
+    await new Promise((resolve6) => {
+      server.close(() => resolve6());
       server.closeAllConnections?.();
     });
   };
-  await new Promise((resolve4, reject) => {
+  await new Promise((resolve6, reject) => {
     server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => resolve4());
+    server.listen(0, "127.0.0.1", () => resolve6());
   });
   const addr = server.address();
   if (!addr || typeof addr === "string") {
@@ -6676,7 +6995,7 @@ async function startDashboardServer(opts = {}) {
       port: boundPort,
       adminToken,
       startedAt: (/* @__PURE__ */ new Date()).toISOString(),
-      version: "3.1.0"
+      version: DASHBOARD_VERSION
     };
     writePrivateAtomic(runtimeFile, JSON.stringify(info, null, 2) + "\n");
   }
@@ -6691,9 +7010,9 @@ async function startDashboardServer(opts = {}) {
   };
 }
 function spawnDetachedSafe(command, args, opts = {}) {
-  return new Promise((resolve4) => {
+  return new Promise((resolve6) => {
     try {
-      const child = spawn2(command, args, {
+      const child = spawn3(command, args, {
         detached: true,
         stdio: "ignore",
         windowsHide: true,
@@ -6704,18 +7023,18 @@ function spawnDetachedSafe(command, args, opts = {}) {
       child.once("error", () => {
         if (!settled) {
           settled = true;
-          resolve4(false);
+          resolve6(false);
         }
       });
       child.once("spawn", () => {
         if (!settled) {
           settled = true;
           child.unref();
-          resolve4(true);
+          resolve6(true);
         }
       });
     } catch {
-      resolve4(false);
+      resolve6(false);
     }
   });
 }

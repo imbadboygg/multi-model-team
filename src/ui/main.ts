@@ -4,6 +4,7 @@ import {
   applyHostFonts,
   applyHostStyleVariables,
 } from "@modelcontextprotocol/ext-apps";
+import type { CliLoginProviderId, CliLoginStatus } from "../core/cli-login";
 import type {
   DashboardState,
   EffortLevel,
@@ -89,7 +90,7 @@ const TEXT = {
     keysSafety: "安全红线：密钥绝不写入 config.json，也不会通过 MCP 工具暴露给大模型；可在本机安全密钥仓（免重启）或环境变量中配置。",
     scanSubs: "扫描本机订阅",
     scanningSubs: "扫描中…",
-    subRadarTitle: "本机已有订阅 & 本地模型（零配置一键接入）",
+    subRadarTitle: "本机 CLI 与本地模型扫描（状态与一键接入）",
     openVaultBtn: "打开本机安全录入窗口（免配环境变量）",
     copyWizardBtn: "复制终端一键向导命令",
     saveVaultBtn: "存入本机密钥仓（免重启）",
@@ -103,6 +104,11 @@ const TEXT = {
     quickAddBtn: "+ 一键加入",
     alreadyAdded: "已在成员池",
     copyLoginBtn: "复制登录命令",
+    oneClickLoginBtn: "一键网页登录",
+    oneClickLoginTerminalBtn: "打开终端登录",
+    loggingInBtn: "登录中…",
+    openLoginWindowBtn: "打开一键登录窗口",
+    getKeyBtn: "1. 去官网领 Key ↗",
     groupSubs: "会员订阅 & Coding Plan（最省钱）",
     groupCloud: "按量云端 API",
     groupLocal: "本地免费 & 网页兜底",
@@ -174,7 +180,7 @@ const TEXT = {
     keysSafety: "Security guardrail: secrets are never stored in config.json or exposed to LLM MCP tools. Save them via the local encrypted vault (no restart) or host env vars.",
     scanSubs: "Scan Local Subscriptions",
     scanningSubs: "Scanning…",
-    subRadarTitle: "Detected Local Subscriptions & Free Models",
+    subRadarTitle: "Local CLI & Free Model Scanner",
     openVaultBtn: "Open Local Secure Vault Window",
     copyWizardBtn: "Copy CLI Setup Command",
     saveVaultBtn: "Save to Local Vault (Instant)",
@@ -188,6 +194,11 @@ const TEXT = {
     quickAddBtn: "+ Quick Add",
     alreadyAdded: "Added",
     copyLoginBtn: "Copy Login Cmd",
+    oneClickLoginBtn: "One-Click Login",
+    oneClickLoginTerminalBtn: "Open Terminal Login",
+    loggingInBtn: "Signing in…",
+    openLoginWindowBtn: "Open Login Window",
+    getKeyBtn: "1. Get Key on Official Site ↗",
     groupSubs: "Subscriptions & Coding Plans",
     groupCloud: "Pay-as-you-go Cloud APIs",
     groupLocal: "Local Free & Manual Relay",
@@ -227,11 +238,14 @@ let discovery: SubscriptionDiscovery | null = null;
 let isScanningSubs = false;
 let isMutatingVault = false;
 let showRelayDrawer = false;
+let cliLoginState: CliLoginStatus | null = null;
+let cliLoginPollTimer: number | undefined;
+let isStartingCliLogin = false;
 let toastTimer: number | undefined;
 let toastMessage = "";
 let canSendMessage = false;
 
-const app = new App({ name: "multi-model-team", version: "3.1.0" }, {});
+const app = new App({ name: "multi-model-team", version: "3.1.1" }, {});
 const isHttpMode = Boolean((window as unknown as { __M3T_HTTP_MODE__?: boolean }).__M3T_HTTP_MODE__);
 const PROOF_STORAGE_KEY = "m3t_dash_proof";
 let httpSessionProof = "";
@@ -280,14 +294,54 @@ function t() {
   return TEXT[isEn() ? "en" : "zh-CN"];
 }
 
-function showToast(msg: string) {
+function updateToastDom() {
+  const slot = document.getElementById("toast-slot");
+  if (slot) {
+    slot.innerHTML = toastMessage ? `<div class="toast">${esc(toastMessage)}</div>` : "";
+  }
+}
+
+function bindCliLoginBannerEvents(scope: ParentNode) {
+  const dismissLoginBtn = scope.querySelector<HTMLButtonElement>("#btn-dismiss-login");
+  if (dismissLoginBtn) {
+    dismissLoginBtn.onclick = () => {
+      stopCliLoginPolling();
+      cliLoginState = null;
+      render();
+    };
+  }
+  bindExternalLinks(scope);
+}
+
+function bindExternalLinks(scope: ParentNode) {
+  if (isHttpMode) return;
+  scope.querySelectorAll<HTMLAnchorElement>("a[data-open-url]").forEach((link) => {
+    link.onclick = (e) => {
+      const url = link.dataset.openUrl;
+      if (!url) return;
+      e.preventDefault();
+      void openExternalUrl(url);
+    };
+  });
+}
+
+function updateCliLoginBannerDom() {
+  const slot = document.getElementById("cli-login-banner-slot");
+  if (slot) {
+    slot.innerHTML = renderCliLoginBanner();
+    bindCliLoginBannerEvents(slot);
+  }
+}
+
+function showToast(msg: string, durationMs = 3000) {
   toastMessage = msg;
-  render();
+  if (document.getElementById("toast-slot")) updateToastDom();
+  else render();
   if (toastTimer) window.clearTimeout(toastTimer);
   toastTimer = window.setTimeout(() => {
     toastMessage = "";
-    render();
-  }, 3000);
+    updateToastDom();
+  }, durationMs);
 }
 
 function extractToolError(res: ToolResponse<unknown>, fallback: string): string {
@@ -583,31 +637,238 @@ function addNewMemberToDraft() {
 }
 
 async function callHttpBroker<T>(
-  path: "/api/secret" | "/api/provider" | "/api/discover",
+  path: "/api/secret" | "/api/provider" | "/api/discover" | "/api/cli-login" | "/api/cli-login-status",
   method: "POST" | "DELETE",
   body: Record<string, unknown>,
+  timeoutMs?: number,
 ): Promise<{ ok: boolean; error?: string; data?: T }> {
-  const res = await fetch(path, {
-    method,
-    credentials: "same-origin",
-    headers: {
-      "Content-Type": "application/json",
-      "X-M3T-Request": "1",
-      "X-M3T-Proof": httpSessionProof,
-    },
-    body: JSON.stringify(body),
-  });
-  const data = (await res.json().catch(() => ({}))) as T & { ok?: boolean; error?: string };
-  if (!res.ok) return { ok: false, error: data.error || `HTTP ${res.status}` };
-  return { ok: true, data };
+  const controller = timeoutMs && timeoutMs > 0 ? new AbortController() : null;
+  const timer = controller ? window.setTimeout(() => controller.abort(), timeoutMs) : undefined;
+  try {
+    const res = await fetch(path, {
+      method,
+      credentials: "same-origin",
+      headers: {
+        "Content-Type": "application/json",
+        "X-M3T-Request": "1",
+        "X-M3T-Proof": httpSessionProof,
+      },
+      body: JSON.stringify(body),
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+    const data = (await res.json().catch(() => ({}))) as T & { ok?: boolean; error?: string };
+    if (!res.ok) return { ok: false, error: data.error || `HTTP ${res.status}` };
+    return { ok: true, data };
+  } finally {
+    if (timer !== undefined) window.clearTimeout(timer);
+  }
 }
 
-async function copyText(text: string) {
+function safeHttpsUrl(url?: string): string | null {
+  if (!url || !/^https:\/\/[^\s"'<>]+$/i.test(url)) return null;
+  try {
+    const u = new URL(url);
+    return u.protocol === "https:" && !u.username && !u.password ? u.href : null;
+  } catch {
+    return null;
+  }
+}
+
+function stopCliLoginPolling() {
+  if (cliLoginPollTimer !== undefined) {
+    window.clearTimeout(cliLoginPollTimer);
+    cliLoginPollTimer = undefined;
+  }
+}
+
+// B1 彻底修复：凭据、中转、登录与轮询刷新永远只更新环境/探测/厂商/历史视图，
+// 绝不改写 draftConfig、baselineDiskConfig 或 configRevision，防止任何后台刷新破坏草稿或跨窗口错写成员。
+function mergeLiveEnvironmentState(next: DashboardState) {
+  if (!state) {
+    syncFromState(next);
+    return;
+  }
+  state = {
+    ...state,
+    env: next.env,
+    providers: next.providers,
+    presets: next.presets,
+    recentRuns: next.recentRuns,
+    lastHealthCheck: next.lastHealthCheck,
+  };
+}
+
+function isEditingSensitiveForm(): boolean {
+  if (showRelayDrawer) return true;
+  const active = document.activeElement as HTMLElement | null;
+  if (!active) return false;
+  const tag = active.tagName.toLowerCase();
+  return tag === "input" || tag === "textarea" || tag === "select";
+}
+
+function renderOrPatchBanner() {
+  if (isEditingSensitiveForm()) {
+    updateCliLoginBannerDom();
+  } else {
+    render();
+  }
+}
+
+const MAX_LOGIN_POLL_MS = 210_000;
+let cliLoginPollDeadline = 0;
+
+function scheduleNextCliLoginPoll() {
+  stopCliLoginPolling();
+  if (!isHttpMode || cliLoginState?.status !== "running") return;
+  if (Date.now() >= cliLoginPollDeadline) {
+    cliLoginState = {
+      ...cliLoginState,
+      status: "failed",
+      finishedAt: new Date().toISOString(),
+      message: isEn() ? "Login polling timed out — click Scan to recheck." : "等待登录超时，如已完成授权请点击「扫描本机订阅」刷新状态。",
+    };
+    renderOrPatchBanner();
+    return;
+  }
+  cliLoginPollTimer = window.setTimeout(() => void pollCliLoginStatus(), 1500);
+}
+
+async function pollCliLoginStatus() {
+  cliLoginPollTimer = undefined;
+  if (!isHttpMode) return;
+  const remaining = cliLoginState?.status === "running"
+    ? Math.max(1000, Math.min(15_000, cliLoginPollDeadline - Date.now()))
+    : 15_000;
+  try {
+    const res = await callHttpBroker<{
+      login?: CliLoginStatus;
+      state?: DashboardState;
+      discovery?: SubscriptionDiscovery;
+    }>("/api/cli-login-status", "POST", {}, remaining);
+    if (!res.ok || !res.data?.login) {
+      if (cliLoginState?.status === "running") {
+        cliLoginState = {
+          ...cliLoginState,
+          status: "failed",
+          finishedAt: new Date().toISOString(),
+          message: res.error || (isEn() ? "Lost connection to login service." : "查询登录状态失败，请刷新页面后重试。"),
+        };
+      }
+      renderOrPatchBanner();
+      return;
+    }
+    const prevStatus = cliLoginState?.status;
+    cliLoginState = res.data.login;
+    if (res.data.discovery) discovery = res.data.discovery;
+    if (res.data.state?.config) mergeLiveEnvironmentState(res.data.state);
+
+    renderOrPatchBanner();
+
+    if (cliLoginState.status === "running") {
+      scheduleNextCliLoginPoll();
+    } else if (prevStatus === "running" && cliLoginState.status === "succeeded") {
+      showToast(isEn() ? "Sign-in succeeded! Status refreshed." : "登录成功！状态已自动刷新为已就绪");
+    } else if (prevStatus === "running" && cliLoginState.status === "failed") {
+      showToast(cliLoginState.message || (isEn() ? "Sign-in failed" : "登录未完成"));
+    }
+  } catch {
+    if (cliLoginState?.status === "running") {
+      cliLoginState = {
+        ...cliLoginState,
+        status: "failed",
+        finishedAt: new Date().toISOString(),
+        message: isEn() ? "Network error while checking login status." : "轮询登录状态时连接中断，请点击「扫描本机订阅」确认结果。",
+      };
+      renderOrPatchBanner();
+    }
+  }
+}
+
+async function handleStartCliLogin(providerId: CliLoginProviderId) {
+  if (!isHttpMode) {
+    await handleOpenVaultPanel();
+    return;
+  }
+  isStartingCliLogin = true;
+  render();
+  try {
+    const res = await callHttpBroker<{
+      login?: CliLoginStatus;
+      state?: DashboardState;
+    }>("/api/cli-login", "POST", { providerId });
+    if (!res.ok || !res.data?.login) {
+      showToast(res.error || (isEn() ? "Could not start CLI login" : "无法启动登录，请检查 CLI 是否已安装"));
+      return;
+    }
+    cliLoginState = res.data.login;
+    if (res.data.state?.config) mergeLiveEnvironmentState(res.data.state);
+    if (cliLoginState.status === "running") {
+      cliLoginPollDeadline = Date.now() + MAX_LOGIN_POLL_MS;
+      scheduleNextCliLoginPoll();
+      showToast(isEn() ? "Opened official browser login — waiting for completion…" : "已拉起官方网页登录，完成后将自动变绿灯…");
+    } else if (cliLoginState.status === "opened_terminal") {
+      showToast(cliLoginState.message);
+    } else if (cliLoginState.status === "succeeded") {
+      void handleDiscoverSubscriptions(true);
+      showToast(isEn() ? "Sign-in succeeded!" : "登录成功！");
+    } else if (cliLoginState.status === "failed") {
+      showToast(cliLoginState.message || "登录失败");
+    }
+  } catch {
+    showToast(isEn() ? "Network error starting CLI login" : "启动登录时连接面板失败");
+  } finally {
+    isStartingCliLogin = false;
+    render();
+  }
+}
+
+async function copyText(text: string, silent = false): Promise<boolean> {
   try {
     await navigator.clipboard.writeText(text);
-    showToast(t().copiedToast);
+    if (!silent) showToast(t().copiedToast);
+    return true;
   } catch {
-    showToast(text);
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand("copy");
+      ta.remove();
+      if (ok) {
+        if (!silent) showToast(t().copiedToast);
+        return true;
+      }
+    } catch {
+      /* ignore */
+    }
+    if (!silent) showToast(text, 8000);
+    return false;
+  }
+}
+
+async function openExternalUrl(rawUrl: string) {
+  const url = safeHttpsUrl(rawUrl);
+  if (!url) return;
+  if (!isHttpMode) {
+    try {
+      const res = await app.openLink({ url });
+      if (!res?.isError) {
+        showToast(isEn() ? "Opened official page in your browser" : "已在系统浏览器打开官网页面");
+        return;
+      }
+    } catch {
+      /* Host denied or unsupported — fall back to clipboard */
+    }
+    const copied = await copyText(url, true);
+    showToast(
+      copied
+        ? (isEn() ? `Copied official link — paste in browser: ${url}` : `已自动复制官网网址，请粘贴到浏览器打开：${url}`)
+        : (isEn() ? `Open in browser: ${url}` : `请复制此网址到浏览器打开：${url}`),
+      8000,
+    );
   }
 }
 
@@ -667,7 +928,7 @@ async function handleSaveVaultSecret(envName: string, inputEl: HTMLInputElement 
       showToast(res.error || "保存密钥失败");
       return;
     }
-    if (res.data?.state?.config) syncFromState(res.data.state);
+    if (res.data?.state?.config) mergeLiveEnvironmentState(res.data.state);
     void handleDiscoverSubscriptions(true);
     showToast(`${envName}: ${t().vaultSavedToast}`);
   } finally {
@@ -685,7 +946,7 @@ async function handleDeleteVaultSecret(envName: string) {
       showToast(res.error || "清除密钥失败");
       return;
     }
-    if (res.data?.state?.config) syncFromState(res.data.state);
+    if (res.data?.state?.config) mergeLiveEnvironmentState(res.data.state);
     void handleDiscoverSubscriptions(true);
     showToast(`${envName}: ${t().vaultDeletedToast}`);
   } finally {
@@ -701,15 +962,13 @@ async function handleSaveCustomRelay() {
   const baseUrl = get("relay-url");
   const adapter = get("relay-adapter") === "anthropic-messages" ? "anthropic-messages" : "openai-chat";
   const defaultModel = get("relay-model");
-  const credentialEnv = get("relay-env").toUpperCase();
+  const rawEnv = get("relay-env").toUpperCase();
+  const autoEnv = `M3T_RELAY_${rawId.toUpperCase().replace(/[^A-Z0-9]+/g, "_")}_API_KEY`;
   const secretEl = document.getElementById("relay-secret") as HTMLInputElement | null;
   const secretValue = secretEl?.value.trim() ?? "";
+  const credentialEnv = rawEnv || (secretValue ? autoEnv : "");
   if (!label || !baseUrl || !defaultModel) {
     showToast(isEn() ? "Name, Base URL and Model are required" : "名称、端点地址和默认模型不能为空");
-    return;
-  }
-  if (secretValue && !credentialEnv) {
-    showToast(isEn() ? "Credential Env Name is required when saving a key" : "保存密钥时请填写凭据变量名（如 MY_SUB_API_KEY）");
     return;
   }
   const payload: Record<string, unknown> = {
@@ -719,20 +978,20 @@ async function handleSaveCustomRelay() {
     adapter,
     baseUrl,
     defaultModel,
+    createOnly: true,
     ...(credentialEnv ? { credentialEnv } : { apiKeyRequired: false }),
     ...(secretValue ? { secretValue } : {}),
   };
   isMutatingVault = true;
-  render();
   try {
     const res = await callHttpBroker<{ providerId?: string; state?: DashboardState }>("/api/provider", "POST", payload);
-    if (secretEl) secretEl.value = "";
     if (!res.ok) {
-      showToast(res.error || "保存中转失败，请检查地址（需 https:// 或本机回环）与变量名格式（*_API_KEY）");
+      showToast(res.error || "保存中转失败，请检查唯一 ID 是否重复、地址（需 https:// 或本机回环）及变量名格式");
       return;
     }
+    if (secretEl) secretEl.value = "";
     showRelayDrawer = false;
-    if (res.data?.state?.config) syncFromState(res.data.state);
+    if (res.data?.state?.config) mergeLiveEnvironmentState(res.data.state);
     if (res.data?.providerId) {
       newProviderId = res.data.providerId;
       newMemberName = label;
@@ -741,7 +1000,7 @@ async function handleSaveCustomRelay() {
     showToast(t().relaySavedToast);
   } finally {
     isMutatingVault = false;
-    render();
+    if (!showRelayDrawer) render();
   }
 }
 
@@ -754,7 +1013,7 @@ async function handleDeleteCustomRelay(id: string) {
       showToast(res.error || "移除自定义中转失败");
       return;
     }
-    if (res.data?.state?.config) syncFromState(res.data.state);
+    if (res.data?.state?.config) mergeLiveEnvironmentState(res.data.state);
     if (newProviderId === id && state?.providers[0]) {
       newProviderId = state.providers[0].id;
       newMemberName = isEn() ? state.providers[0].labelEn : state.providers[0].label;
@@ -803,6 +1062,23 @@ function secretSourceBadge(envName: string | null | undefined): string {
   return `<span class="badge badge-warn">${isEn() ? "Key needed" : "待配凭据"}</span>`;
 }
 
+function renderCliLoginBanner(): string {
+  if (!cliLoginState || cliLoginState.status === "idle") return "";
+  const cls = cliLoginState.status === "succeeded" ? "ok" : cliLoginState.status === "failed" ? "err" : "";
+  const authUrl = safeHttpsUrl(cliLoginState.verificationUrl);
+  return `
+    <div class="cli-login-banner ${cls}">
+      <div class="row-inline">
+        ${cliLoginState.status === "running" ? `<span class="spinner spinner-sm"></span>` : ""}
+        <span>${esc(cliLoginState.message)}</span>
+      </div>
+      <div class="row-inline">
+        ${authUrl ? `<a class="btn btn-sm btn-primary" data-open-url="${esc(authUrl)}" href="${esc(authUrl)}" target="_blank" rel="noopener noreferrer">🔗 ${isEn() ? "Open Auth Page ↗" : "打开官方授权页 ↗"}</a>` : ""}
+        ${cliLoginState.status !== "running" ? `<button class="btn btn-sm" id="btn-dismiss-login">×</button>` : ""}
+      </div>
+    </div>`;
+}
+
 function renderSubscriptionRadar(): string {
   const tr = t();
   const st = state!;
@@ -827,8 +1103,8 @@ function renderSubscriptionRadar(): string {
       installed: Boolean(st.env.claudePath),
       loggedIn: st.env.claudeLoggedIn,
       detectedPath: st.env.claudePath,
-      loginCommand: "claude login",
-      alreadyInMembers: st.config.members.some((m) => m.providerId === "claude-code"),
+      loginCommand: "claude auth login",
+      alreadyInMembers: st.config.members.some((m) => m.providerId === "claude-code" && !/^deepseek/i.test(m.model)),
     },
     {
       providerId: "gemini-cli",
@@ -848,20 +1124,73 @@ function renderSubscriptionRadar(): string {
       const badge = c.installed && c.loggedIn
         ? `<span class="badge badge-ok">● ${esc(tr.ready)}</span>`
         : c.installed
-          ? `<span class="badge badge-warn">◐ ${isEn() ? "Login needed" : "待登录"}</span>`
-          : `<span class="badge badge-err">○ ${isEn() ? "Not found" : "未安装"}</span>`;
-      const action = c.alreadyInMembers
-        ? `<span class="badge badge-info">${esc(tr.alreadyAdded)}</span>`
-        : c.installed && c.loggedIn
-          ? `<button class="btn btn-sm btn-primary" data-quick-add="${esc(c.providerId)}" ${isSaving ? "disabled" : ""}>${esc(tr.quickAddBtn)}</button>`
-          : `<button class="btn btn-sm" data-copy-cmd="${esc(c.loginCommand)}">${esc(tr.copyLoginBtn)}: ${esc(c.loginCommand)}</button>`;
+          ? `<span class="badge badge-warn">◐ ${isEn() ? "Not signed in" : "已安装 · 未登录"}</span>`
+          : `<span class="badge badge-err">○ ${isEn() ? "Not installed" : "未安装"}</span>`;
+
+      let note = "";
+      if (c.providerId === "claude-code" && c.installed && !c.loggedIn && st.env.claudeUsesDeepSeek) {
+        note = isEn()
+          ? "CLI detected (currently bridged to DeepSeek only, no official Claude login)."
+          : "已检测到 claude.cmd（当前仅桥接 DeepSeek，未登录官方 Claude）。";
+      } else if (c.providerId === "gemini-cli" && c.installed && !c.loggedIn) {
+        note = isEn()
+          ? "Run `gemini` (/auth) for Enterprise OAuth, or save GEMINI_API_KEY in Vault for personal accounts."
+          : "终端运行 gemini（进界面输 /auth）登录；个人账号推荐直接配 GEMINI_API_KEY（已支持加密仓免重启）。";
+      }
+
+      const actions: string[] = [];
+      if (c.alreadyInMembers) {
+        actions.push(`<span class="badge badge-info">${esc(tr.alreadyAdded)}</span>`);
+      } else if (c.installed && c.loggedIn) {
+        actions.push(
+          `<button class="btn btn-sm btn-primary" data-quick-add="${esc(c.providerId)}" ${isSaving ? "disabled" : ""}>${esc(tr.quickAddBtn)}</button>`,
+        );
+      }
+
+      // 只要未登录（即使已在成员池中！），始终保留一键登录或领 Key 引导按钮
+      if (!c.loggedIn) {
+        const isThisRunning = cliLoginState?.status === "running" && cliLoginState.providerId === c.providerId;
+        if (c.installed) {
+          if (isHttpMode) {
+            const loginLabel = isThisRunning
+              ? tr.loggingInBtn
+              : c.providerId === "gemini-cli"
+                ? tr.oneClickLoginTerminalBtn
+                : tr.oneClickLoginBtn;
+            actions.push(
+              `<button class="btn btn-sm btn-primary" data-cli-login="${esc(c.providerId)}" ${isStartingCliLogin || cliLoginState?.status === "running" ? "disabled" : ""}>🔑 ${esc(loginLabel)}</button>`,
+            );
+          } else {
+            actions.push(
+              `<button class="btn btn-sm btn-primary" data-open-vault-inline="1">🔑 ${esc(tr.openLoginWindowBtn)}</button>`,
+            );
+          }
+        }
+        if (c.providerId === "gemini-cli") {
+          const geminiUrl = safeHttpsUrl(providerById("gemini-api")?.keyConsoleUrl);
+          if (geminiUrl) {
+            actions.push(
+              `<a class="btn btn-sm" data-open-url="${esc(geminiUrl)}" href="${esc(geminiUrl)}" target="_blank" rel="noopener noreferrer">🔗 ${isEn() ? "Get Free Key ↗" : "官网领免费 Key ↗"}</a>`,
+            );
+          }
+          actions.push(
+            `<button class="btn btn-sm" data-goto-provider="gemini-api">${isEn() ? "Paste Key" : "去填 GEMINI_API_KEY"}</button>`,
+          );
+        } else {
+          actions.push(
+            `<button class="btn btn-sm" data-copy-cmd="${esc(c.loginCommand)}">${esc(tr.copyLoginBtn)}</button>`,
+          );
+        }
+      }
+
       return `
         <div class="sub-item">
           <div class="sub-item-top">
             <strong>${esc(c.label)}</strong>
             ${badge}
           </div>
-          <div class="sub-item-actions">${action}</div>
+          ${note ? `<div class="muted sub-note">${esc(note)}</div>` : ""}
+          <div class="sub-item-actions">${actions.join("")}</div>
         </div>`;
     })
     .join("");
@@ -893,12 +1222,12 @@ function renderSubscriptionRadar(): string {
 
   return `
     <div class="sub-radar">
-      <div class="card-title-row" style="margin-bottom:4px;">
-        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-          <div class="section-title" style="margin:0;">⚡ ${esc(tr.subRadarTitle)}</div>
+      <div class="card-title-row mb-4">
+        <div class="row-inline">
+          <div class="section-title m-0">⚡ ${esc(tr.subRadarTitle)}</div>
           <span class="badge pill-vault">🔒 ${esc(vaultLabel)}</span>
         </div>
-        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <div class="row-inline">
           ${rightBtns}
           <button class="btn btn-sm" id="btn-scan-subs" ${isScanningSubs ? "disabled" : ""}>
             ${esc(isScanningSubs ? tr.scanningSubs : tr.scanSubs)}
@@ -909,6 +1238,7 @@ function renderSubscriptionRadar(): string {
         ${cliCards}
         ${localCards}
       </div>
+      <div id="cli-login-banner-slot">${renderCliLoginBanner()}</div>
     </div>`;
 }
 
@@ -1067,13 +1397,20 @@ function renderMembers(): string {
   };
 
   const renderSelectedCredentialBox = () => {
+    const consoleUrl = safeHttpsUrl(selectedSpec.keyConsoleUrl);
     if (!selectedSpec.credentialEnv) {
       if (selectedSpec.loginCommand) {
+        const isCliId = selectedSpec.id === "codex-cli" || selectedSpec.id === "claude-code" || selectedSpec.id === "gemini-cli";
         return `
           <div class="vault-bar">
             <div class="vault-inline-row" style="justify-content:space-between;">
-              <span class="muted">${isEn() ? "Uses local CLI subscription login — no API key needed:" : "直接使用本机 CLI 订阅登录态，无需配置 API Key："} <code class="mono">${esc(selectedSpec.loginCommand)}</code></span>
-              <button class="btn btn-sm" data-copy-cmd="${esc(selectedSpec.loginCommand)}">${esc(tr.copyLoginBtn)}</button>
+              <span class="muted">${isEn() ? "Uses official CLI subscription login — no API key needed:" : "直接使用官方 CLI 会员登录态，无需 API Key："} <code class="mono">${esc(selectedSpec.loginCommand)}</code></span>
+              <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                ${isCliId && isHttpMode ? `<button class="btn btn-sm btn-primary" data-cli-login="${esc(selectedSpec.id)}" ${isStartingCliLogin || cliLoginState?.status === "running" ? "disabled" : ""}>🔑 ${esc(selectedSpec.id === "gemini-cli" ? tr.oneClickLoginTerminalBtn : tr.oneClickLoginBtn)}</button>` : ""}
+                ${!isHttpMode ? `<button class="btn btn-sm btn-primary" data-open-vault-inline="1">🔑 ${esc(tr.openLoginWindowBtn)}</button>` : ""}
+                ${consoleUrl ? `<a class="btn btn-sm" data-open-url="${esc(consoleUrl)}" href="${esc(consoleUrl)}" target="_blank" rel="noopener noreferrer">🔗 ${esc(tr.getKeyBtn)}</a>` : ""}
+                <button class="btn btn-sm" data-copy-cmd="${esc(selectedSpec.loginCommand)}">${esc(tr.copyLoginBtn)}</button>
+              </div>
             </div>
           </div>`;
       }
@@ -1081,15 +1418,22 @@ function renderMembers(): string {
     }
     const envName = selectedSpec.credentialEnv;
     const src: SecretSource = st.env.secretSources?.[envName] ?? (st.env.detectedCredentials[envName] ? "env" : "none");
+    const step1Btn = consoleUrl
+      ? `<a class="btn btn-sm" data-open-url="${esc(consoleUrl)}" href="${esc(consoleUrl)}" target="_blank" rel="noopener noreferrer">🔗 ${esc(tr.getKeyBtn)}</a>`
+      : "";
     if (isHttpMode) {
       return `
         <div class="vault-bar">
           <div class="vault-inline-row" style="justify-content:space-between;">
             <span class="muted"><strong>${esc(envName)}</strong> ${secretSourceBadge(envName)}${selectedSpec.baseUrl ? ` · <span class="mono">${esc(selectedSpec.baseUrl)}</span>` : ""}</span>
-            ${src === "vault" ? `<button class="btn btn-sm btn-danger" data-del-vault="${esc(envName)}" ${isMutatingVault ? "disabled" : ""}>${esc(tr.clearVaultBtn)}</button>` : ""}
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              ${step1Btn}
+              ${src === "vault" ? `<button class="btn btn-sm btn-danger" data-del-vault="${esc(envName)}" ${isMutatingVault ? "disabled" : ""}>${esc(tr.clearVaultBtn)}</button>` : ""}
+            </div>
           </div>
           <div class="vault-inline-row">
-            <input id="vault-key-input" class="input mono" type="password" autocomplete="off" placeholder="${esc(isEn() ? `Paste ${envName} (stored encrypted, never shown again)` : `粘贴 ${envName}（加密存入本机密钥仓，免重启立即生效）`)}" />
+            <span class="step-badge">2</span>
+            <input id="vault-key-input" class="input mono" type="password" autocomplete="off" placeholder="${esc(isEn() ? `Paste ${envName} here (stored encrypted, active immediately)` : `把领到的 ${envName} 粘贴到这里（加密存入本机密钥仓，免重启立即生效）`)}" />
             <button class="btn btn-primary btn-sm" id="btn-save-vault" data-vault-env="${esc(envName)}" ${isMutatingVault ? "disabled" : ""}>🔒 ${esc(tr.saveVaultBtn)}</button>
           </div>
         </div>`;
@@ -1097,8 +1441,9 @@ function renderMembers(): string {
     return `
       <div class="vault-bar">
         <div class="vault-inline-row" style="justify-content:space-between;">
-          <span class="muted"><strong>${esc(envName)}</strong> ${secretSourceBadge(envName)} · ${isEn() ? "For zero-env instant setup, open the local authenticated vault window:" : "不想配环境变量？一键打开本机安全录入窗口直接填 Key（免重启、绝不经过大模型）："}</span>
+          <span class="muted"><strong>${esc(envName)}</strong> ${secretSourceBadge(envName)} · ${isEn() ? "Get your key on the official site, then save it in the local authenticated vault window:" : "两步免重启配置：先去官网领 Key，再点右侧打开本机安全录入窗口直接粘贴："}</span>
           <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            ${step1Btn}
             <button class="btn btn-sm btn-primary" id="btn-open-vault-members">${esc(tr.openVaultBtn)}</button>
             <button class="btn btn-sm" data-copy-cmd="node scripts/add-subscription.mjs">${esc(tr.copyWizardBtn)}</button>
           </div>
@@ -1139,8 +1484,8 @@ function renderMembers(): string {
               <input id="relay-model" class="input mono" placeholder="qwen3-coder-plus" />
             </div>
             <div class="field">
-              <label for="relay-env">${isEn() ? "Credential Env Name (*_API_KEY)" : "凭据变量名（须以 _API_KEY 结尾）"}</label>
-              <input id="relay-env" class="input mono" placeholder="MY_SUB_API_KEY" />
+              <label for="relay-env">${isEn() ? "Credential Env Name (auto M3T_RELAY_* if empty)" : "凭据变量名（留空自动生成独立 M3T_RELAY_*）"}</label>
+              <input id="relay-env" class="input mono" placeholder="M3T_RELAY_MY_SUB_API_KEY" />
             </div>
           </div>
           <div class="vault-inline-row" style="margin-top:10px;">
@@ -1176,7 +1521,7 @@ function renderMembers(): string {
         ? `
         <div class="field">
           <label>${esc(tr.effortLabel)}</label>
-          <select class="select" data-m-idx="${idx}" data-m-field="effort">
+          <select class="select" data-m-id="${esc(m.id)}" data-m-field="effort">
             ${EFFORT_LEVELS.map((lv) => `<option value="${lv}" ${lv === (m.effort ?? "high") ? "selected" : ""}>${lv}</option>`).join("")}
           </select>
         </div>`
@@ -1194,22 +1539,22 @@ function renderMembers(): string {
           </div>
           <div style="display:flex;align-items:center;gap:8px;">
             <label style="display:flex;align-items:center;gap:4px;font-size:12px;cursor:pointer;">
-              <input type="checkbox" data-m-idx="${idx}" data-m-field="enabled" ${m.enabled ? "checked" : ""} /> 启用
+              <input type="checkbox" data-m-id="${esc(m.id)}" data-m-field="enabled" ${m.enabled ? "checked" : ""} /> 启用
             </label>
             <button class="btn btn-sm" data-probe-member="${esc(m.id)}" ${probingMemberId === m.id ? "disabled" : ""}>
               ${esc(probingMemberId === m.id ? tr.testingOne : tr.testOne)}
             </button>
-            <button class="btn btn-sm btn-danger" data-del-member="${idx}">${esc(tr.deleteMember)}</button>
+            <button class="btn btn-sm btn-danger" data-del-member="${esc(m.id)}">${esc(tr.deleteMember)}</button>
           </div>
         </div>
         <div class="form-grid">
           <div class="field">
             <label>${esc(tr.memberNameLabel)}</label>
-            <input class="input" data-m-idx="${idx}" data-m-field="name" value="${esc(m.name)}" />
+            <input class="input" data-m-id="${esc(m.id)}" data-m-field="name" value="${esc(m.name)}" />
           </div>
           <div class="field">
             <label>${esc(tr.modelLabel)}</label>
-            <input class="input mono" list="mlist-${idx}" data-m-idx="${idx}" data-m-field="model" value="${esc(m.model)}" />
+            <input class="input mono" list="mlist-${idx}" data-m-id="${esc(m.id)}" data-m-field="model" value="${esc(m.model)}" />
             <datalist id="mlist-${idx}">
               ${suggestions.map((s) => `<option value="${esc(s)}"></option>`).join("")}
             </datalist>
@@ -1217,7 +1562,7 @@ function renderMembers(): string {
           ${effortSelect}
           <div class="field">
             <label>${esc(tr.timeoutLabel)}</label>
-            <input class="input" type="number" min="0" step="60" data-m-idx="${idx}" data-m-field="timeoutSec" value="${esc(m.timeoutSec)}" />
+            <input class="input" type="number" min="0" step="60" data-m-id="${esc(m.id)}" data-m-field="timeoutSec" value="${esc(m.timeoutSec)}" />
           </div>
         </div>
         ${liveTest ? `<div class="muted" style="margin-top:6px;">实测：<strong>${liveTest.ok ? "PASS" : "FAIL"}</strong> · ${esc(liveTest.message)}（${esc(formatDuration(liveTest.latencyMs))}）</div>` : ""}
@@ -1248,6 +1593,7 @@ function renderMembers(): string {
       <div class="provider-grid">${localProviders.map(renderChip).join("")}</div>
 
       ${renderSelectedCredentialBox()}
+      <div id="cli-login-banner-slot">${renderCliLoginBanner()}</div>
       ${relayDrawerHtml}
 
       <div class="form-grid" style="margin-top:12px;">
@@ -1620,28 +1966,32 @@ function bindEvents() {
   const addMemberBtn = document.getElementById("btn-add-member");
   if (addMemberBtn) addMemberBtn.onclick = () => addNewMemberToDraft();
 
-  // Member edits
-  document.querySelectorAll<HTMLInputElement | HTMLSelectElement>("[data-m-idx]").forEach((el) => {
-    el.onchange = () => {
-      const idx = Number(el.dataset.mIdx);
+  // Member edits (bound by stable member ID + live oninput tracking)
+  document.querySelectorAll<HTMLInputElement | HTMLSelectElement>("[data-m-id]").forEach((el) => {
+    const applyMemberEdit = (reRender: boolean) => {
+      const memberId = el.dataset.mId;
       const field = el.dataset.mField;
-      const target = draftConfig.members[idx];
+      const target = draftConfig.members.find((m) => m.id === memberId);
       if (!target || !field) return;
       if (field === "enabled") target.enabled = (el as HTMLInputElement).checked;
       else if (field === "name") target.name = el.value.trim() || target.id;
       else if (field === "model") target.model = el.value.trim() || target.model;
       else if (field === "effort") target.effort = el.value as EffortLevel;
       else if (field === "timeoutSec") target.timeoutSec = Math.max(0, Number(el.value) || 0);
-      render();
+      if (reRender) render();
     };
+    if (el.tagName.toLowerCase() === "input" && (el as HTMLInputElement).type !== "checkbox") {
+      el.oninput = () => applyMemberEdit(false);
+    }
+    el.onchange = () => applyMemberEdit(true);
   });
 
   document.querySelectorAll<HTMLButtonElement>("[data-del-member]").forEach((btn) => {
     btn.onclick = () => {
-      const idx = Number(btn.dataset.delMember);
-      const removed = draftConfig.members[idx];
-      if (!removed) return;
-      draftConfig.members.splice(idx, 1);
+      const memberId = btn.dataset.delMember;
+      const idx = draftConfig.members.findIndex((m) => m.id === memberId);
+      if (idx < 0) return;
+      const [removed] = draftConfig.members.splice(idx, 1);
       for (const r of ["advisor", "worker", "reviewer"] as RoleId[]) {
         draftConfig.roles[r].candidates = draftConfig.roles[r].candidates.filter((id) => id !== removed.id);
       }
@@ -1746,6 +2096,20 @@ function bindEvents() {
     if (el) el.onclick = () => void handleOpenVaultPanel();
   }
 
+  document.querySelectorAll<HTMLButtonElement>("[data-open-vault-inline]").forEach((btn) => {
+    btn.onclick = () => void handleOpenVaultPanel();
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-cli-login]").forEach((btn) => {
+    btn.onclick = () => {
+      const pid = btn.dataset.cliLogin as CliLoginProviderId | undefined;
+      if (pid) void handleStartCliLogin(pid);
+    };
+  });
+
+  bindCliLoginBannerEvents(document);
+  bindExternalLinks(document);
+
   document.querySelectorAll<HTMLButtonElement>("[data-copy-cmd]").forEach((btn) => {
     btn.onclick = () => {
       const cmd = btn.dataset.copyCmd;
@@ -1758,6 +2122,21 @@ function bindEvents() {
       const pid = btn.dataset.quickAdd;
       const model = btn.dataset.quickModel || undefined;
       if (pid) void quickAddDiscoveredProvider(pid, model);
+    };
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-goto-provider]").forEach((btn) => {
+    btn.onclick = () => {
+      const pid = btn.dataset.gotoProvider;
+      if (!pid) return;
+      const spec = providerById(pid);
+      if (spec) {
+        newProviderId = spec.id;
+        newMemberName = isEn() ? spec.labelEn : spec.label;
+        newMemberModel = spec.defaultModel;
+      }
+      activeTab = "members";
+      render();
     };
   });
 
@@ -1859,7 +2238,7 @@ function render() {
     </div>
 
     ${body}
-    ${toastMessage ? `<div class="toast">${esc(toastMessage)}</div>` : ""}
+    <div id="toast-slot">${toastMessage ? `<div class="toast">${esc(toastMessage)}</div>` : ""}</div>
   `;
 
   bindEvents();
@@ -1938,4 +2317,10 @@ async function bootstrap() {
   void handleDiscoverSubscriptions(true);
 }
 
+window.addEventListener("beforeunload", stopCliLoginPolling);
+window.addEventListener("focus", () => {
+  if (cliLoginState?.status === "opened_terminal" && !isEditingSensitiveForm()) {
+    void pollCliLoginStatus();
+  }
+});
 void bootstrap();

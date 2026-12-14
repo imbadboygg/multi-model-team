@@ -2,21 +2,31 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
+import { z } from "zod";
 import type { DashboardState, HealthCheckResult, PluginConfig, TeamPresetId } from "../shared/types.js";
+import { saveSubscriptionRelay } from "../codex/dashboard-server.js";
+import { CliLoginBusyError, cliLoginProvider, createCliLoginManager } from "../core/cli-login.js";
 import { applyTeamPreset, loadConfig, loadConfigBundle, saveConfig } from "../core/config.js";
-import { probeEnvironment } from "../core/envprobe.js";
+import { discoverLocalSubscriptions, probeEnvironment } from "../core/envprobe.js";
 import { probeSingleMember, runHealthCheck } from "../core/health.js";
 import { withFileLock } from "../core/lock.js";
-import { loadProviderCatalog, TEAM_PRESETS } from "../core/providers/catalog.js";
+import { loadProviderCatalog, removeLocalProvider, TEAM_PRESETS } from "../core/providers/catalog.js";
 import { runAdvisor, runReviewer, runWorker } from "../core/providers/engine.js";
 import { redactSecrets, redactStructured } from "../core/security.js";
-import { getVaultBackendInfo } from "../core/secrets.js";
+import { deleteSecret, getSecretSource, getVaultBackendInfo, setSecret } from "../core/secrets.js";
 import { clearHistory, getRunDetail, listRuns } from "../core/store.js";
 
 export const name = "dsh-multi-model-team";
 export const API_PREFIX = "/dsh-multi-model/api";
 const MAX_BODY_BYTES = 128 * 1024;
+const MAX_WRITE_BYTES = 16 * 1024;
+const MAX_LOGIN_BYTES = 4 * 1024;
 const VALID_PRESETS = new Set(TEAM_PRESETS.map(p => p.id));
+const secretSetInput = z.object({ envName: z.string(), value: z.string() }).strict();
+const secretNameInput = z.object({ envName: z.string() }).strict();
+const providerIdInput = z.object({ id: z.string() }).strict();
+const emptyInput = z.object({}).strict();
+const cliLoginInput = z.object({ providerId: cliLoginProvider }).strict();
 
 /** DeepSeek Harness 专属默认阵容：DSH (DeepSeek) 任宿主总管，军师默认 Gemini/千问，执行与审查默认 GPT Codex */
 export const DEFAULT_DSH_CONFIG: PluginConfig = {
@@ -377,13 +387,13 @@ function sendJson(res: ServerResponse, status: number, payload: unknown) {
   res.end(body);
 }
 
-async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+async function readJsonBody(req: IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
   let total = 0;
   for await (const chunk of req) {
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     total += buf.length;
-    if (total > MAX_BODY_BYTES) {
+    if (total > maxBytes) {
       const err = new Error("请求体过大") as Error & { statusCode?: number };
       err.statusCode = 413;
       throw err;
@@ -393,14 +403,21 @@ async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknow
   const raw = Buffer.concat(chunks).toString("utf8").trim();
   if (!raw) return {};
   const parsed = JSON.parse(raw);
-  return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    const err = new Error("请求体必须为 JSON 对象") as Error & { statusCode?: number };
+    err.statusCode = 400;
+    throw err;
+  }
+  return parsed as Record<string, unknown>;
 }
 
 export function createDshApiHandler(
   dataDir: string,
   getConnection: () => ConnectionService | undefined,
+  opts: { cliLogin?: ReturnType<typeof createCliLoginManager> } = {},
 ) {
   let lastHealthCheck: HealthCheckResult | undefined;
+  const cliLogin = opts.cliLogin ?? createCliLoginManager(dataDir);
 
   function checkTrust(req: IncomingMessage, res: ServerResponse, peer?: DshWebPeer): boolean {
     const conn = getConnection();
@@ -526,10 +543,112 @@ export function createDshApiHandler(
         return;
       }
 
+      if (pathname === `${API_PREFIX}/discover`) {
+        if (method !== "POST") { sendJson(res, 405, { ok: false, error: "仅支持 POST" }); return; }
+        emptyInput.parse(await readJsonBody(req, MAX_WRITE_BYTES));
+        ensureDshConfig(dataDir);
+        const config = loadConfig(dataDir);
+        const providers = loadProviderCatalog(dataDir);
+        const discovery = await discoverLocalSubscriptions(dataDir, config, providers);
+        sendJson(res, 200, { ok: true, discovery, state: getDshDashboardState(dataDir, lastHealthCheck) });
+        return;
+      }
+
+      if (pathname === `${API_PREFIX}/secret`) {
+        if (method === "POST") {
+          const { envName, value } = secretSetInput.parse(await readJsonBody(req, MAX_WRITE_BYTES));
+          setSecret(dataDir, envName, value);
+          lastHealthCheck = undefined;
+          sendJson(res, 200, {
+            ok: true,
+            envName,
+            source: getSecretSource(dataDir, envName),
+            state: getDshDashboardState(dataDir, lastHealthCheck),
+          });
+          return;
+        }
+        if (method === "DELETE") {
+          const { envName } = secretNameInput.parse(await readJsonBody(req, MAX_WRITE_BYTES));
+          deleteSecret(dataDir, envName);
+          lastHealthCheck = undefined;
+          sendJson(res, 200, {
+            ok: true,
+            envName,
+            source: getSecretSource(dataDir, envName),
+            state: getDshDashboardState(dataDir, lastHealthCheck),
+          });
+          return;
+        }
+        sendJson(res, 405, { ok: false, error: "仅支持 POST 或 DELETE" });
+        return;
+      }
+
+      if (pathname === `${API_PREFIX}/provider`) {
+        if (method === "POST") {
+          const body = await readJsonBody(req, MAX_WRITE_BYTES);
+          const saved = saveSubscriptionRelay(dataDir, body);
+          lastHealthCheck = undefined;
+          sendJson(res, 200, {
+            ok: true,
+            providerId: saved.id,
+            state: getDshDashboardState(dataDir, lastHealthCheck),
+          });
+          return;
+        }
+        if (method === "DELETE") {
+          const { id } = providerIdInput.parse(await readJsonBody(req, MAX_WRITE_BYTES));
+          removeLocalProvider(dataDir, id);
+          lastHealthCheck = undefined;
+          sendJson(res, 200, {
+            ok: true,
+            id,
+            state: getDshDashboardState(dataDir, lastHealthCheck),
+          });
+          return;
+        }
+        sendJson(res, 405, { ok: false, error: "仅支持 POST 或 DELETE" });
+        return;
+      }
+
+      if (pathname === `${API_PREFIX}/cli-login`) {
+        if (method !== "POST") { sendJson(res, 405, { ok: false, error: "仅支持 POST" }); return; }
+        const { providerId } = cliLoginInput.parse(await readJsonBody(req, MAX_LOGIN_BYTES));
+        const login = await cliLogin.start(providerId);
+        sendJson(res, 200, { ok: true, login, state: getDshDashboardState(dataDir, lastHealthCheck) });
+        return;
+      }
+
+      if (pathname === `${API_PREFIX}/cli-login-status`) {
+        if (method !== "POST") { sendJson(res, 405, { ok: false, error: "仅支持 POST" }); return; }
+        emptyInput.parse(await readJsonBody(req, MAX_LOGIN_BYTES));
+        const login = cliLogin.getStatus();
+        ensureDshConfig(dataDir);
+        const config = loadConfig(dataDir);
+        const providers = loadProviderCatalog(dataDir);
+        const discovery = login.status === "succeeded" || login.status === "opened_terminal"
+          ? await discoverLocalSubscriptions(dataDir, config, providers)
+          : undefined;
+        sendJson(res, 200, {
+          ok: true,
+          login,
+          state: getDshDashboardState(dataDir, lastHealthCheck),
+          ...(discovery ? { discovery } : {}),
+        });
+        return;
+      }
+
       sendJson(res, 404, { ok: false, error: "未知接口路径" });
     } catch (error) {
+      if (error instanceof CliLoginBusyError) {
+        sendJson(res, 409, { ok: false, error: error.message });
+        return;
+      }
+      const isSensitiveRoute = pathname === `${API_PREFIX}/secret` || pathname === `${API_PREFIX}/provider`;
       const status = (error as { statusCode?: number }).statusCode || (error instanceof SyntaxError ? 400 : 400);
-      sendJson(res, status, { ok: false, error: redactSecrets(error instanceof Error ? error.message : String(error)) });
+      const message = isSensitiveRoute
+        ? "凭据或中转配置校验失败，请检查地址、唯一 ID 及变量名格式"
+        : redactSecrets(error instanceof Error ? error.message : String(error));
+      sendJson(res, status, { ok: false, error: message });
     }
   };
 }
@@ -557,7 +676,9 @@ export function apply(ctx: CordisContext) {
   });
 
   ctx.inject?.(["webServer"], (webCtx) => {
-    const handler = createDshApiHandler(dataDir, () => liveConnection);
+    const cliLogin = createCliLoginManager(dataDir);
+    webCtx.effect?.(() => () => cliLogin.dispose(), "dsh-multi-model-team: cli-login cleanup");
+    const handler = createDshApiHandler(dataDir, () => liveConnection, { cliLogin });
     const paths = [
       `${API_PREFIX}/state`,
       `${API_PREFIX}/config`,
@@ -566,6 +687,11 @@ export function apply(ctx: CordisContext) {
       `${API_PREFIX}/health`,
       `${API_PREFIX}/run`,
       `${API_PREFIX}/clear-history`,
+      `${API_PREFIX}/discover`,
+      `${API_PREFIX}/secret`,
+      `${API_PREFIX}/provider`,
+      `${API_PREFIX}/cli-login`,
+      `${API_PREFIX}/cli-login-status`,
     ];
     for (const p of paths) {
       webCtx.effect?.(

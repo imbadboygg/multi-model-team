@@ -39,6 +39,7 @@ export interface ProviderSpec {
   adapter: AdapterKind;
   billingKind?: "subscription" | "api" | "free";
   docsUrl?: string;
+  keyConsoleUrl?: string;
   loginCommand?: string;
   badge?: string;
   baseUrl?: string;

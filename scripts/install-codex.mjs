@@ -33,12 +33,15 @@ export const SERVER_NAME = "multi-model-team";
 export const SKILL_NAME = "multi-model-orchestrator";
 export const RULE_BEGIN_PREFIX = "<!-- m3t:codex-rules:begin";
 export const RULE_END = "<!-- m3t:codex-rules:end -->";
-const PLUGIN_VERSION = "3.1.0";
+const PLUGIN_VERSION = "3.1.1";
 
 /** 需要透传给 Codex MCP 子进程的本机环境变量名（仅列变量名，绝不写密钥原值！） */
 export const FORWARDED_ENV_VARS = [
   "M3T_DEPTH",
   "M3T_HOST_TIMEOUT_CAP_SEC",
+  "CODEX_HOME",
+  "CLAUDE_CONFIG_DIR",
+  "GEMINI_CLI_HOME",
   "DEEPSEEK_API_KEY",
   "DASHSCOPE_API_KEY",
   "MOONSHOT_API_KEY",

@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { SecretSource } from "../shared/types.js";
@@ -69,8 +69,8 @@ function fileKey(dir: string, create: boolean) {
   return key;
 }
 
-function decrypt(dir: string, file: string): Secrets {
-  const envelope = JSON.parse(readFileSync(file, "utf8"));
+function decrypt(dir: string, serialized: string): Secrets {
+  const envelope = JSON.parse(serialized);
   const { version, backend: kind, wrappedKey, iv, tag, ciphertext, updatedAt } = envelope;
   if (version !== 1 || kind !== backend() || typeof updatedAt !== "string") throw new Error("Invalid vault");
   const key = kind === "windows-dpapi" ? dpapi("Unprotect", decode(wrappedKey)) : fileKey(dir, false);
@@ -98,18 +98,23 @@ function readVault(dataDir: string): Secrets {
     return {};
   }
   // Include file identity to catch same-size atomic replacements on coarse clocks.
-  const stamp = [backend(), stat.mtimeMs, stat.size, stat.ino, stat.ctimeMs];
+  const stamp: Array<string | number> = [backend(), stat.mtimeMs, stat.size, stat.ino, stat.ctimeMs];
   if (backend() === "file-aes-gcm-0600") {
     checkedPath(join(dir, "runtime"), "directory", true);
-    const key = checkedPath(join(dir, "runtime", "vault.key"), "file", true);
+    const keyFile = join(dir, "runtime", "vault.key");
+    const key = checkedPath(keyFile, "file", true);
     if (!key) throw new Error("Missing vault key");
-    stamp.push(key.ino, key.mtimeMs, key.ctimeMs, key.size);
+    const keyHash = createHash("sha256").update(readFileSync(keyFile)).digest("hex");
+    stamp.push(key.ino, key.mtimeMs, key.ctimeMs, key.size, keyHash);
   }
-  const id = stamp.join(":");
+  // An in-place rewrite can preserve every stat field within one filesystem tick.
+  // Compare the encrypted bytes and authenticate that same snapshot on a miss.
+  const serialized = readFileSync(file, "utf8");
+  const id = stamp.join(":") + ":" + serialized;
   let entry = cache.get(dir);
   if (entry?.stamp !== id) {
     try {
-      entry = { stamp: id, values: decrypt(dir, file) };
+      entry = { stamp: id, values: decrypt(dir, serialized) };
       cache.set(dir, entry);
     } catch {
       cache.delete(dir);

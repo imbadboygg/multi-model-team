@@ -27,7 +27,7 @@ export function systemProgram(name: string) {
   return join(process.env.SystemRoot || "C:\\Windows", "System32", name);
 }
 
-function buildMinimalEnv(): NodeJS.ProcessEnv {
+export function buildMinimalEnv(): NodeJS.ProcessEnv {
   const keys = windows
     ? ["SystemRoot", "COMSPEC", "WINDIR", "PATH", "TEMP", "TMP"]
     : ["PATH", "HOME", "LANG", "LC_ALL", "DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "TMPDIR"];
@@ -54,14 +54,14 @@ function invocation(command: string, args: string[], env: NodeJS.ProcessEnv) {
   };
 }
 
-function killTree(pid: number, fallback: () => void) {
+export function killTree(pid: number, fallback: () => void) {
   if (!windows) {
     try { process.kill(-pid, "SIGKILL"); } catch { fallback(); }
     return;
   }
   try {
     const killer = spawn(systemProgram("taskkill.exe"), ["/T", "/F", "/PID", String(pid)],
-      { windowsHide: true, shell: false, stdio: "ignore" });
+      { windowsHide: true, shell: false, stdio: "ignore", env: buildMinimalEnv() });
     killer.once("error", fallback);
     killer.once("exit", code => { if (code !== 0) fallback(); });
   } catch { fallback(); }
